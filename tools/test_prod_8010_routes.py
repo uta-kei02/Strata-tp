@@ -43,7 +43,7 @@ DEPLOY = os.path.join(SCRIPTS, "deploy_prod_8010_grow.sh")
 CTL = os.path.join(SCRIPTS, "prod_8010_ctl.sh")
 
 STAGE_BIN = os.path.join(WORK, "logs", "tmp", "gatec_step1", "stage_strata", "engine", "strata-split-2-sm75")
-STAGE_MD5 = "74b9d3a2f959db58fb15cba0012ba7e3"                   # logs/tmp/s8z_gen_m1_gateB.txt（Step 8z 汎用化 M1 の host 側だけ。SASS 0 行差分）
+STAGE_MD5 = "153c8ec110ce00390e15010fd401cbf5"                   # logs/tmp/s8z_gen_m2_gateB.txt（Step 8z 汎用化 M2 の host 側だけ。SASS 0 行差分）
 GROW_DEFAULT_KNOBS = {"FNX_ZERO_BOOT_HYDRATE_ROWS": "1024",
                       "FNX_L3_CAP_MIB": "8192",
                       "FNX_L2_DYN_FILE_N": "256",
@@ -72,7 +72,23 @@ GROW_DEFAULT_KNOBS = {"FNX_ZERO_BOOT_HYDRATE_ROWS": "1024",
                       # measured p_cold, and the engine prints the arithmetic it used. 0 is the old build (MAXT
                       # alone), a positive number is the operator's own floor, and classic resolves to no gate at all
                       # even when nobody names it, which is what keeps a classic plan byte for byte what it was.
-                      "FNX_L2_PF_MIN_ROWS": "auto"}
+                      "FNX_L2_PF_MIN_ROWS": "auto",
+                      # Step 8z generalized M2 (対策 A + the box-shaped numbers). FNX_ZB_FILL_SCRATCH is the switch
+                      # that seats a cold row straight into the card's own pinned ring instead of asking l3_pool for
+                      # it: the 2026-12-31 grow boot read 27,942 rows into the pool's bound and was refused 73,999
+                      # times by a builder that was itself a refill row (logs/tmp/s8z_tier1_ple_oculink_probe.txt),
+                      # and every one of those rows was then released keep=false because PR #27 -- a host copy of
+                      # bytes that live in VRAM. The ring's DMA lifetime rule (fill_arena.hpp's three states and the
+                      # fence-before-sync order) is unit-tested for byte equality against the synchronous road.
+                      # The other three are not settings, they are facts: MLOCK 8 GiB / swap 8 GiB / CPU 50 % are
+                      # what one 2026-12 machine wanted, and auto asks that machine instead (run_strata_tp.sh §5.2,
+                      # with the same shape fnx::mem::plan uses). 87 % of the CPUs here is the measured 75 %-takes-
+                      # wait_l3-from-6.14-to-2.31-ms curve (logs/tmp/s8z_tier1_bench.txt) generalised by the box.
+                      "FNX_ZB_FILL_SCRATCH": "1",
+                      "FNX_ZB_FILL_SCRATCH_MIB": "auto",
+                      "STRATA_TP_MLOCK_MAX_GIB": "auto",
+                      "STRATA_TP_MEM_SWAP_MAX": "auto",
+                      "STRATA_TP_CPU_PCT": "auto"}
 # The pool bound went 8,192 -> 4,096 when Step 8z B-1 (src/prefill.cu's FNX_ZB_PF_DIRECT) took the cold rows of
 # the PROMPT road off the pinned pool, and back to 8,192 when the 230-turn run on top of B-1 measured what the
 # DECODE alone needs (logs/tmp/s8z_post_b1b4_gap_audit.md). 4,096 MiB / 48 layers is one 85.33 MiB slice =
@@ -488,6 +504,80 @@ class ControllerPlanTestCase(unittest.TestCase):
                              % (garbage, bad.stdout + bad.stderr))
             self.assertIn("L2_PF_MIN_ROWS", bad.stderr + bad.stdout)
 
+    def test_the_fill_scratch_is_armed_for_grow_and_refused_when_junk(self):
+        """FNX_ZB_FILL_SCRATCH / _MIB: the seat-fill road, and the one word that puts it back.
+
+        The scratch is the host-only half of 対策 A (fill_arena.hpp): a cold row nobody has cut yet goes into the
+        card's pinned ring instead of the pool's bound. grow arms it by default because that is where the measured
+        27,942 built / 73,999 refused(building) came from (logs/tmp/s8z_tier1_ple_oculink_probe.txt); naming 0 is
+        the whole retreat (expert_body(), the road every build until now ran), and the size stays auto because the
+        ring's rows come from the card (gu_e_stride + down_e_stride) and its MiB from the ceiling the box answers.
+        classic never reaches it -- engine.cu's zb_fill_scratch_on() asks fnx::zero_boot() first -- but the names
+        are stripped all the same, because a fallback that inherits a knob is a fallback that fails twice.
+        """
+        def plan_of(extra=None):
+            got = self.ctl("start", "zeroboot-grow", "--dry-run", extra=extra or {})
+            self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+            return [one for one in got.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+
+        self.assertIn("FNX_ZB_FILL_SCRATCH=1", plan_of(),
+                      "grow does not arm the fill scratch:\n%s" % plan_of())
+        self.assertIn("FNX_ZB_FILL_SCRATCH_MIB=auto", plan_of(),
+                      "the ring's size is the ceiling's answer, not a constant:\n%s" % plan_of())
+        for op, eng, values in (("ZB_FILL_SCRATCH", "FNX_ZB_FILL_SCRATCH", ("0", "1")),
+                                ("ZB_FILL_SCRATCH_MIB", "FNX_ZB_FILL_SCRATCH_MIB", ("auto", "AUTO", "16", "1024"))):
+            for value in values:
+                plan = plan_of({op: value})
+                self.assertIn("%s=%s" % (eng, value), plan,
+                              "the operator's %s=%s never reached the grow environment\n%s" % (op, value, plan))
+            emptied = plan_of({op: ""})
+            self.assertNotIn("%s=" % eng, emptied,
+                             "an emptied %s must reach the engine as nothing, not as grow's default\n%s" % (op, emptied))
+        # shapes the engine would silently turn back into a default, or a ring nobody can pin: 66 here, not at boot
+        for op, garbage in (("ZB_FILL_SCRATCH", "2"), ("ZB_FILL_SCRATCH", "true"), ("ZB_FILL_SCRATCH", "off"),
+                            ("ZB_FILL_SCRATCH_MIB", "twelve"), ("ZB_FILL_SCRATCH_MIB", "1025"),
+                            ("ZB_FILL_SCRATCH_MIB", "15"), ("ZB_FILL_SCRATCH_MIB", "0"),
+                            ("ZB_FILL_SCRATCH_MIB", "-1")):
+            bad = self.ctl("start", "zeroboot-grow", "--dry-run", extra={op: garbage})
+            self.assertEqual(bad.returncode, 66,
+                             "%s=%r is not one of the shapes this knob has\n%s" % (op, garbage, bad.stdout + bad.stderr))
+            self.assertIn(op, bad.stderr + bad.stdout)
+
+    def test_the_box_shaped_knobs_answer_the_box_and_refuse_a_typo(self):
+        """MLOCK / SWAP / CPU share go auto for grow, and stay a number the operator can still name.
+
+        These three are the launcher's own numbers (out/run_strata_tp.sh reads STRATA_TP_* at :50 / :59 / :65 /
+        :85), so grow has to hand them over by those names, and classic has to lose them (the probe's fallback
+        died on exactly this: logs/tmp/s8z_tier1_ple_oculink_probe.txt:35 and :49). "auto" is the only word that
+        means "ask the machine" here -- "-1", which the row-count knobs use, means nothing to a GiB or a per cent,
+        so it is refused at 66 rather than reaching bash's arithmetic.
+        """
+        def plan_of(extra=None):
+            got = self.ctl("start", "zeroboot-grow", "--dry-run", extra=extra or {})
+            self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+            return [one for one in got.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+
+        plan = plan_of()
+        for eng in ("STRATA_TP_MLOCK_MAX_GIB", "STRATA_TP_MEM_SWAP_MAX", "STRATA_TP_CPU_PCT"):
+            self.assertIn("%s=auto" % eng, plan, "grow does not ask the box for %s:\n%s" % (eng, plan))
+        for op, eng, value in (("MLOCK_MAX_GIB", "STRATA_TP_MLOCK_MAX_GIB", "24"),
+                               ("MEM_SWAP_MAX", "STRATA_TP_MEM_SWAP_MAX", "16"),
+                               ("CPU_PCT", "STRATA_TP_CPU_PCT", "75")):
+            named = plan_of({op: value})
+            self.assertIn("%s=%s" % (eng, value), named,
+                          "the operator's %s=%s lost to grow's auto\n%s" % (op, value, named))
+            self.assertNotIn("%s=auto" % eng, named, "auto survived a named %s\n%s" % (op, named))
+            emptied = plan_of({op: ""})
+            self.assertNotIn("%s=" % eng, emptied,
+                             "an emptied %s must reach the launcher as nothing, not as auto\n%s" % (op, emptied))
+        for op, garbage in (("MLOCK_MAX_GIB", "-1"), ("MLOCK_MAX_GIB", "513"), ("MLOCK_MAX_GIB", "auto2"),
+                            ("MEM_SWAP_MAX", "-1"), ("MEM_SWAP_MAX", "513"), ("MEM_SWAP_MAX", "eight"),
+                            ("CPU_PCT", "-1"), ("CPU_PCT", "101"), ("CPU_PCT", "75%")):
+            bad = self.ctl("start", "zeroboot-grow", "--dry-run", extra={op: garbage})
+            self.assertEqual(bad.returncode, 66,
+                             "%s=%r is neither auto nor a number in range\n%s" % (op, garbage, bad.stdout + bad.stderr))
+            self.assertIn(op, bad.stderr + bad.stdout)
+
     def test_classic_strips_the_measurement_knobs_and_the_launcher_ones_too(self):
         """A fallback that inherits a knob is a fallback that fails twice (the probe measured exactly that).
 
@@ -499,7 +589,10 @@ class ControllerPlanTestCase(unittest.TestCase):
         """
         for knob in ("FNX_ZB_DRAIN", "FNX_ZB_DRAIN_FLOOR_MIB", "FNX_L2_PF_TIMING", "FNX_L2_PF_MIN_ROWS",
                      "FNX_DEC_PROF", "FNX_DEC_PROF_EVERY", "FNX_DEC_STATS", "FNX_DEC_STATS_EVERY",
-                     "STRATA_TP_MLOCK_MAX_GIB", "STRATA_TP_MEM_SWAP_MAX", "STRATA_TP_CPU_PCT",
+                     "STRATA_TP_MLOCK_MAX_GIB", "FNX_MLOCK_MAX_GIB", "STRATA_TP_MEM_SWAP_MAX",
+                     "STRATA_TP_MEM_CAP_GIB", "STRATA_TP_HOST_RAM_GIB", "STRATA_TP_CPU_PCT", "FNX_CPU_PCT",
+                     "FNX_ZB_FILL_SCRATCH", "FNX_ZB_FILL_SCRATCH_MIB",
+                     "FNX_MLOCK_ORDER", "FNX_MLOCK_TOK_MIN_MIB",
                      "STRATA_TP_L2_PF_TIMING", "STRATA_TP_DEC_PROF", "STRATA_TP_DEC_PROF_EVERY",
                      "STRATA_TP_DEC_STATS", "STRATA_TP_DEC_STATS_EVERY"):
             self.assertIn(knob, self.classic_plan()["classic"])

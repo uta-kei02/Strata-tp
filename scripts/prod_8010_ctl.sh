@@ -77,6 +77,29 @@
 #                                                       0 = 無効（従来の MAXT 下限のみ）、正整数 = 手動固定。エンジン側は
 #                                                       classic（FNX_ZERO_BOOT=0）では auto にしないので既定でも 1 バイト
 #                                                       も変わらない。auto / -1 / 0..8192 以外（rc=66）
+#     ZB_FILL_SCRATCH   -> FNX_ZB_FILL_SCRATCH      （grow 既定 1（汎用化 M2・対策 A）。cold 行を l3_pool 経由でなく
+#                                                       card 専用の pinned fill scratch へ直接切るスイッチ。0 = その場で
+#                                                       従来（pool の ensure 路）へ撤退。engine 側は zero boot のときだけ
+#                                                       読む（engine.cu の zb_fill_scratch_on）ので classic は無影響）
+#     ZB_FILL_SCRATCH_MIB -> FNX_ZB_FILL_SCRATCH_MIB（grow 既定 auto = 実効 ceiling から fnx::fill::scratch_mib_auto()
+#                                                       が決める（56 GiB で 128 MiB・1 GiB 上限・行サイズはカード実値）。
+#                                                       auto / 16..1024、それ以外（rc=66）
+#     MLOCK_MAX_GIB     -> STRATA_TP_MLOCK_MAX_GIB  （grow 既定 auto。ラッパが RLIMIT_MEMLOCK として与える上限だけで、
+#                                                       auto は fnx::mem::plan の形（ceiling - pool 15% 上限 24 GiB -
+#                                                       anon 4% - 余裕 4 GiB）から bash が決める。実際にロックする量は
+#                                                       memlock.hpp:144-157 が RLIMIT と MemAvailable から決めるので、
+#                                                       上限を大きくしても枠より多くはロックしない（本機 41 GiB 上限に
+#                                                       実ロック 27.14 GiB）。MLOCK_MAX_GIB="" はラッパ既定 8 へ戻る）
+#     MEM_SWAP_MAX      -> STRATA_TP_MEM_SWAP_MAX    （grow 既定 auto = max(16, ceiling/2) を SwapTotal まで。実測の
+#                                                       8 GiB 枠は 1 マシンの推定で、probe では swap.current 7.85〜10.65
+#                                                       GiB がその枠に張り付いた（logs/tmp/
+#                                                       s8z_tier1_ple_oculink_probe.txt）。0 = swap 不可（ラッパ既定の
+#                                                       逃げ口を閉じる意味はそのままだから、明示 0 だけを尊重する））
+#     CPU_PCT           -> STRATA_TP_CPU_PCT        （grow 既定 auto = allowed CPUs から OS 2 本と card あたり 1 本の
+#                                                       manager を空けた値（50..95 へ clamp、run_strata_tp.sh §5.2）。
+#                                                       実測アンカーは 75%（allowed 26.67 の 20 本）で wait_l3 が
+#                                                       6.14 -> 2.31 ms（logs/tmp/s8z_tier1_bench.txt）。A/B は 75/85/95。
+#                                                       数値を渡せば auto を完全に無視する）
 #   C++ 側は読めない値を黙って既定へ戻す（env_int）か例外でティアを閉じる（env_num）ので、数で無い値はここで rc=66 ではねる。
 #   終了コード: 0 ok / 1 起動・検診の失敗 / 60 ラッパが無い / 62 grow 配置が未検証 / 64 知らない引数・start でポートが已在る / 66 実測ノブ（ZB_SWAP_FLOOR_MIB など）が数値・範囲で無い
 set -euo pipefail
@@ -103,7 +126,7 @@ LOOP_LOG="${LOOP_LOG:-$STATE_DIR/grow_loop.log}"
 TOOLS="$REPO/tools"
 PY="${STRATA_TP_PYTHON:-/run/media/utamaru/SSD-PUTU3C/strata_env/venv/bin/python3}"
 
-GROW_BIN_MD5="${GROW_BIN_MD5:-74b9d3a2f959db58fb15cba0012ba7e3}"    # logs/tmp/s8z_gen_m1_gateB.txt（Step 8z 汎用化 M1 の host 側だけ。SASS は 0 行差分）
+GROW_BIN_MD5="${GROW_BIN_MD5:-153c8ec110ce00390e15010fd401cbf5}"    # logs/tmp/s8z_gen_m2_gateB.txt（Step 8z 汎用化 M2 の host 側だけ。SASS は 0 行差分）
 GROW_SEATS="${GROW_SEATS:-24:370,40:449,27:311,44:402,3:78,15:494}" # logs/tmp/s8b18_loop/live/engine_online.log で実発火
 GROW_RANK="${GROW_RANK:-1}"
 # FNX_ZB_SWAP_FLOOR_MIB の C++ 既定は Step 2A-1 で「増分判定」になった（zero_boot.hpp:478-530 の parse_swap_gate:
@@ -150,8 +173,10 @@ GROW_KNOBS=(FNX_ZERO_BOOT FNX_ZERO_BOOT_HYDRATE FNX_ZERO_BOOT_HYDRATE_ROWS FNX_Z
 # 自動フォールバックは start_classic() の 1 本を通るので、ここが 1 箇所であれば両方に効く。
 CLASSIC_STRIP=("${GROW_KNOBS[@]}"
                 FNX_ZB_DRAIN FNX_ZB_DRAIN_FLOOR_MIB FNX_L2_PF_TIMING FNX_L2_PF_MIN_ROWS
+                FNX_ZB_FILL_SCRATCH FNX_ZB_FILL_SCRATCH_MIB FNX_MLOCK_ORDER FNX_MLOCK_TOK_MIN_MIB
                 FNX_DEC_PROF FNX_DEC_PROF_EVERY FNX_DEC_STATS FNX_DEC_STATS_EVERY
-                STRATA_TP_MLOCK_MAX_GIB STRATA_TP_MEM_SWAP_MAX STRATA_TP_CPU_PCT STRATA_TP_L2_PF_TIMING
+                STRATA_TP_MLOCK_MAX_GIB FNX_MLOCK_MAX_GIB STRATA_TP_MEM_SWAP_MAX STRATA_TP_MEM_CAP_GIB
+                STRATA_TP_HOST_RAM_GIB STRATA_TP_CPU_PCT FNX_CPU_PCT STRATA_TP_L2_PF_TIMING
                 STRATA_TP_DEC_PROF STRATA_TP_DEC_PROF_EVERY STRATA_TP_DEC_STATS STRATA_TP_DEC_STATS_EVERY)
 
 DRY=0
@@ -361,6 +386,16 @@ bench_knob() {   # bench_knob <運用者名前> <engine 名前> <int|bit|num> [�
                               return 0 ;;
             esac
         fi
+        # 汎用化 M2 の auto 系（STRATA_TP_MLOCK_MAX_GIB / MEM_SWAP_MAX / CPU_PCT / FNX_ZB_FILL_SCRATCH_MIB）は
+        # 「機械に聞く」が auto の一語だけ。-1 はラッパ側（run_strata_tp.sh:593 以降）で数値検査に落ちる無意味な
+        # 形なので、ここではめずに 66 で返す（int の撤退意味は上の mode=auto 側に残してある）。
+        if [ "$mode" = autoword ]; then
+            case "$raw" in
+                auto|AUTO) GROW_ENV+=("$eng=$raw")
+                           say "grow bench knob: $eng=$raw（$op で設定済み）"
+                           return 0 ;;
+            esac
+        fi
         case "$raw" in
             ''|*[!0-9-]*) die "$op=$raw は整数でありません" 66 ;;
         esac
@@ -500,6 +535,34 @@ grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実
     # （FNX_ZERO_BOOT=0 では gate 0）ので、switch classic では CLASSIC_STRIP が必ず env -u で消す。
     if [ -z "${L2_PF_MIN_ROWS+x}" ]; then L2_PF_MIN_ROWS=auto; defaulted+=(L2_PF_MIN_ROWS=auto); fi
     bench_knob L2_PF_MIN_ROWS FNX_L2_PF_MIN_ROWS auto 0 8192 || true
+    # ---------------------------------------------------------------- Step 8z 汎用化 M2（RAM 系・自動配分）
+    # FNX_ZB_FILL_SCRATCH（対策 A）: cold 行を l3_pool の ensure() ででなく card 専用の pinned ring へ直接切る。
+    # grow 起動の実測が 27,942 built / 73,999 refused(building) で、その大半が「座らせた行の host 複製」だった
+    # （logs/tmp/s8z_tier1_ple_oculink_probe.txt）。ring の寿命保証（未完了 DMA を fence/settle で見分ける）は
+    # engine/src/split/src/fill_arena.hpp に実装し、Gate A で TSan 0・同期版/非同期版のバイト一致を検証済み。
+    # 0 はその場で pool 路へ戻る撤退スイッチ（classic はもともと pool 路なので無影響）。
+    if [ -z "${ZB_FILL_SCRATCH+x}" ]; then ZB_FILL_SCRATCH=1; defaulted+=(ZB_FILL_SCRATCH=1); fi
+    bench_knob ZB_FILL_SCRATCH FNX_ZB_FILL_SCRATCH bit || true
+    # 枠の大きさは auto（= scratch_mib_auto(ceiling)：56 GiB で 128 MiB）。行サイズはカード実値から取る
+    # （gu_e_stride + down_e_stride）ので、スロット数は 128 MiB / 1,086,208 B = 123 を hydrate 1 バッチの
+    # FNX_ZERO_BOOT_HYDRATE_ROWS（既定 64、sfnx.cpp:1396）で頭打ちにした 64 になる = 1 バッチでは空が回らない。
+    if [ -z "${ZB_FILL_SCRATCH_MIB+x}" ]; then ZB_FILL_SCRATCH_MIB=auto; defaulted+=(ZB_FILL_SCRATCH_MIB=auto); fi
+    bench_knob ZB_FILL_SCRATCH_MIB FNX_ZB_FILL_SCRATCH_MIB autoword 16 1024 || true
+    # 机の RAM 配分 3 本（auto は run_strata_tp.sh §5.2 の式で機械が答え、数値を渡せば auto は消える）。
+    # grow 既定を auto にするのは、この 3 つが「設定」ではなく「机の実測値」だから（MLOCK 8 / SWAP 8 / CPU 50 は
+    # 2026-12 の 1 台の machine が欲しがった数字）。実ロックは engine 側 fnx::mem::plan() が table 実測から決める
+    # （logs/tmp/s8z_generalized_design_spec.md 改訂 2）で、ここが渡すのは RLIMIT_MEMLOCK の上限だけ。
+    if [ -z "${MLOCK_MAX_GIB+x}" ]; then MLOCK_MAX_GIB=auto; defaulted+=(MLOCK_MAX_GIB=auto); fi
+    bench_knob MLOCK_MAX_GIB STRATA_TP_MLOCK_MAX_GIB autoword 0 512 || true
+    if [ -z "${MEM_SWAP_MAX+x}" ]; then MEM_SWAP_MAX=auto; defaulted+=(MEM_SWAP_MAX=auto); fi
+    bench_knob MEM_SWAP_MAX STRATA_TP_MEM_SWAP_MAX autoword 0 512 || true
+    # CPU_PCT の auto は 87（allowed 32 から OS 2 + manager 2 を空けた値）。75% 実測（wait_l3 6.14 -> 2.31 ms）の
+    # 形をそのまま一般化したものなので、A/B を戻したいときは CPU_PCT=75 と同名 env で渡す。
+    if [ -z "${CPU_PCT+x}" ]; then CPU_PCT=auto; defaulted+=(CPU_PCT=auto); fi
+    bench_knob CPU_PCT STRATA_TP_CPU_PCT autoword 10 100 || true
+    # ceiling 自体は触らない（auto にすると 92% MemTotal = 本機 56 GiB で現値と同額になるが、本番の枠は運用者の
+    # 宣言なので既定では立てず、明示されたときだけ通す）。
+    bench_knob MEM_CAP_GIB STRATA_TP_MEM_CAP_GIB autoword 1 4096 || true
     if [ ${#defaulted[@]} -gt 0 ]; then
         say "grow 既定（運用者の同名 env で上書き、明示的に空にすればエンジン既定へ戻る）: ${defaulted[*]}"
     fi

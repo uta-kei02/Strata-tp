@@ -28,6 +28,8 @@
 #include <cstring>
 #include <algorithm>
 #include <vector>
+
+#include "../../tpopt/tp_opt.hpp"   // fnx::mem::boot_l3_cap_mib: FNX_L3_CAP_MIB=auto asks the host RAM planner
 #include <functional>
 #include <thread>
 
@@ -197,7 +199,22 @@ inline std::vector<int> hydrate_candidates(const int* const* slot_of, int ncards
 // to mean the same number: the host RAM check that runs before a single pool exists, and the pools themselves when
 // they are sized (Model::prepare_cold_pools). The loader's tolerance is part of the rule -- a value that is not a
 // whole number leaves the default the way every other FNX_* knob does, and a negative one means no bound at all.
+//
+// Step 8z generalized M2 (revision 2.2): unset, empty or "auto" is the host RAM planner's answer -- the same
+// fnx::mem::plan() the ceiling below was checked against, divided by the cards in the run -- because 4096 was never
+// a number a machine answered: it is what a 61 GiB box with a 56 GiB scope and a 27.14 GiB word table happened to
+// tolerate, and on a 32 GiB box it is a boot that pages 2 GiB of somebody else's working set into swap. The bound is
+// a bound and not an allocation (l3_pool.hpp:549-561 maps a chunk only when a row is asked for and free_rows_ is
+// empty), so an auto answer that is generous costs nothing until the pool really fills. A number the operator typed
+// still wins, negative still means no bound, and when the planner cannot read the box the caller's default is what
+// every build until now got.
 inline long long cold_budget_mib(long long dflt = 4096) {
+    const char* named = std::getenv("FNX_L3_CAP_MIB");
+    const bool operator_named = named != nullptr && *named != '\0' && !fnx::mem::plan_word_is_auto(named);
+    if (!operator_named) {
+        const long long auto_mib = fnx::mem::boot_l3_cap_mib();
+        if (auto_mib > 0) return auto_mib;
+    }
     long long v = dflt;
     try {
         v = env_int("FNX_L3_CAP_MIB", dflt);

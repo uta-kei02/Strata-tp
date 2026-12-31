@@ -516,6 +516,17 @@ Engine::~Engine() {
     fnx::l2sim::flush_final();
     std::vector<std::function<void()>> o = take_owned();
     for (auto it = o.rbegin(); it != o.rend(); ++it) (*it)();
+    // Step 8z generalized M2: the fill scratch is pinned host memory the Engine owns (Engine::fill_scratch_open),
+    // and this is the only place it comes back. Every card is idle here -- the loop above made each device current and
+    // waited for it -- so no transfer can still be reading a slot, whatever state the ring thinks it left them in.
+    for (int c = 0; c < NCARD; ++c) {
+        FillScratch& f = fill_[(size_t) c];
+        if (f.buf == nullptr) continue;
+        f.arena.close();
+        if ((size_t) c < cb_.size()) cudaSetDevice(cb_[(size_t) c]->dev);
+        cudaFreeHost(f.buf);
+        f.buf = nullptr;
+    }
     cudaGetLastError();
     for (CardBuf* b : cb_) delete b;
 }

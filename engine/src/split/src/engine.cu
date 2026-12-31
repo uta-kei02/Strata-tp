@@ -178,6 +178,100 @@ fnx::l3::Pool* expert_body(const CardW& w, int i, const char** gu, const char** 
     return cold_pair(w, i / NEXP, i % NEXP, false, gu, dn);
 }
 
+// ---------------------------------------------------------------- Step 8z generalized M2: the fill scratch
+//
+// FNX_ZB_FILL_SCRATCH (default 1, zero boot only): a cold row that is not in the pool yet is cut straight into the
+// card's own pinned ring instead of into the pool. The two seats this feeds -- arena_refill and zero_hydrate --
+// release what they copy with keep=false (PR #27, engine.cu:1541-1550 and :1796), so for this road the pool was a
+// toll: the 2026-12-31 grow boot read 27,942 rows into a 4,096 MiB bound and was refused 73,999 times by a builder
+// that was itself a refill row, while the decode's own asks found 3,422 of ~37,000 rows
+// (logs/tmp/s8z_tier1_ple_oculink_probe.txt). The ring cuts the same bytes from the same mapping and leaves the
+// bound to the readers that keep what they cut.
+//
+// Three answers, in the order they are cheap:
+//   1. the pair the loader page-locked, exactly as expert_body() has always answered it -- classic stops here, and
+//      under FNX_ZERO_BOOT=0 nothing below is reached at all;
+//   2. a row the pool already holds READY, borrowed with peek() rather than ensure(): it is page-locked, and a
+//      reference costs no file read. Those looks now count in the pool's own peek line, which is honest -- they are
+//      looks the pool answers -- and is the number the seat-fill counters below report as reuse;
+//   3. nobody holds it: cut it into the ring, with no pool ask at all.
+//
+// The answer comes back the same way expert_body()'s does -- the pool that owns a borrowed row, or null when the
+// bytes are the loader's pair or the ring's own slot. A ring slot is *reserved* here; the caller publishes it when
+// it queues the copy (zero_hydrate) or gives it back the moment its synchronous copy returns (arena_refill). That
+// distinction is the whole DMA-lifetime rule: 1,024 rows x 2 cards of cudaMemcpyAsync are in flight at once, so a
+// single-row scratch would be overwritten before the card had read it.
+//
+// `*slot` answers the slot number when the bytes came out of the ring, and fnx::fill::kNoSlot otherwise. Nothing
+// was written and nothing was reserved when the answer is null.
+static bool zb_fill_scratch_on() {
+    static const bool v = fnx::zero_boot() && env_int("FNX_ZB_FILL_SCRATCH", 1) != 0;
+    return v;
+}
+
+// The drain the ring asks for when every slot is somebody's unread transfer. It has to name the card: zero_hydrate
+// switches devices inside its own loop (engine.cu:1770), and stream 0 belongs to whichever one is current. Restoring
+// the previous device keeps a wrap-around sync from moving the caller's ground under its next call. It never throws:
+// a real failure shows up on the copy that queued it, where the engine's own ck() can say which seat was to blame.
+static void fill_scratch_drain(void* user) {
+    const int dev = (int) (intptr_t) user;
+    int prev = 0;
+    if (cudaGetDevice(&prev) != cudaSuccess) prev = dev;
+    cudaSetDevice(dev);
+    cudaStreamSynchronize((cudaStream_t) 0);
+    if (prev != dev) cudaSetDevice(prev);
+}
+
+fnx::l3::Pool* expert_body_fill(fnx::fill::Arena& ar, bool scratch_on, const CardW& w, int i, const char** gu,
+                                const char** dn, int* slot) {
+    if (gu) *gu = nullptr;
+    if (dn) *dn = nullptr;
+    if (slot) *slot = fnx::fill::kNoSlot;
+    if (i < 0 || i >= NL * NEXP) return nullptr;
+    const char* host_gu = w.ec_host_gu[(size_t) i];
+    const char* host_dn = w.ec_host_dn[(size_t) i];
+    if (host_gu && host_dn) {
+        if (gu) *gu = host_gu;
+        if (dn) *dn = host_dn;
+        return nullptr;   // the loader's pair: its lifetime is the process, and no reference is anybody's to give
+    }
+    if (!fnx::zero_boot()) return nullptr;   // off, a missing pair means this expert has no body at all
+    const int l = i / NEXP, e = i % NEXP;
+    if ((size_t) l >= w.cold_pool.size() || !w.cold_pool[(size_t) l]) return nullptr;
+    const ColdPool* cp = w.cold_pool[(size_t) l].get();
+    if (cp == nullptr || !cp->pool || !cp->geo.ok) return nullptr;
+    // no ring, or the switch off: expert_body() is the function every build until now called, word for word, and the
+    // retreat knob's whole promise is that this is exactly what a run gets back
+    if (!scratch_on || !ar.open_()) return expert_body(w, i, gu, dn);
+    // A row is only an answer laid out the way this card reads one -- the same test cold_pair() runs (engine.cu:70-88),
+    // because a geometry that disagrees hands back weights arranged somewhere else, which is a wrong answer rather
+    // than a missing one. cold_pair() still says so out loud for the road that goes through it.
+    const LayerW& LW = w.L[(size_t) l];
+    if (cp->geo.gs != LW.gu_e_stride || cp->geo.gs + cp->geo.ds != LW.gu_e_stride + LW.down_e_stride) return nullptr;
+    const char* row = nullptr;
+    if (cp->pool->peek(e, &row) == fnx::l3::OK && row) {
+        if (gu) *gu = row;
+        if (dn) *dn = row + cp->geo.gs;   // the row's down slice, exactly as the loader laid one out
+        return cp->pool.get();
+    }
+    const int s = ar.take();
+    if (s >= 0) {
+        char* at = ar.buf(s);
+        if (fnx::expert_fill::fill_row_split(cp->geo, (long long) e, at, at + cp->geo.gs)) {
+            if (gu) *gu = at;
+            if (dn) *dn = at + cp->geo.gs;
+            if (slot) *slot = s;
+            return nullptr;
+        }
+        ar.give_back(s);   // this row's bytes are not the mapping's to cut (a .bank128 geo answers whole rows): free
+    }
+    // Nothing in the ring answered, and the seat is still worth filling: expert_body() is the road every build until
+    // now ran -- it asks the pool, which can read a bank-backed row and can wait for a builder -- and losing a seat
+    // the old code could fill is a regression, not a speed-up. A ring full of unread transfers lands here too, which
+    // is why the ring is sized to one hydrate batch (fill_scratch_open) rather than to a handful of rows.
+    return expert_body(w, i, gu, dn);
+}
+
 // One kernel, one word: it writes the last word of the mapped page-locked CpuMoeBox. A card that cannot reach the
 // tail of that mapping says so here, at start-up and under its own stage name, instead of a second later inside the
 // first verify window (both Turing cards' Xid 31 FAULT_PDE ACCESS_TYPE_VIRT_WRITE could only be told apart by which
@@ -1482,6 +1576,64 @@ std::vector<int> Engine::arena_lent() const {
     return v;
 }
 
+// Card c's fill scratch, pinned the first time a cold row asks for one. Nothing here runs before that moment, so a
+// boot that never cuts a cold row never pays for the ring; and `tried` is set on the way out either way, so a box
+// that cannot pin one more buffer says so once rather than on every row.
+//
+// The size is the host RAM planner's answer, not a constant: FNX_ZB_FILL_SCRATCH_MIB unset or "auto" is
+// fnx::fill::scratch_mib_auto(hard) -- 128 MiB on a 56 GiB ceiling, one MiB per 448 MiB above it, capped at 1 GiB --
+// and the ring never holds more slots than one hydrate batch can put in flight (FNX_ZERO_BOOT_HYDRATE_ROWS), which
+// is what a longer ring would only reserve against a race that cannot happen. `row_bytes` is read from the card, so
+// an IQ3_S build, an IQ4_NL build and a wider model all get a ring that fits their rows without anybody re-deriving
+// a constant (expert_fill.hpp's RowGeo carries the same two strides).
+bool Engine::fill_scratch_open(int c) {
+    FillScratch& f = fill_[(size_t) c];
+    if (f.arena.open_()) return true;
+    if (f.tried) return false;
+    f.tried = true;
+    if (!zb_fill_scratch_on()) return false;
+    const CardW& w = m_.cards[(size_t) c];
+    long long row_bytes = 0;
+    for (int l = 0; l < NL; ++l) {
+        const LayerW& L = w.L[(size_t) l];
+        const long long rb = (long long) L.gu_e_stride + (long long) L.down_e_stride;
+        if (rb > row_bytes) row_bytes = rb;
+    }
+    if (row_bytes <= 0) return false;
+    double hard_gib = 56.0;
+    const fnx::mem::Plan& pl = fnx::mem::boot_plan();
+    if (pl.known && pl.hard > 0.0) hard_gib = pl.hard;
+    long long mib = fnx::fill::scratch_mib_auto(hard_gib);
+    const char* named = std::getenv("FNX_ZB_FILL_SCRATCH_MIB");
+    if (named != nullptr && *named != '\0' && !fnx::mem::plan_word_is_auto(named)) {
+        char* end = nullptr;
+        const unsigned long long asked = std::strtoull(named, &end, 10);
+        if (end != named) mib = (long long) asked;
+    }
+    if (mib <= 0) return false;   // 0 is FNX_ZB_FILL_SCRATCH=0 said in the other knob
+    const int max_rows = std::max(1, (int) env_int("FNX_ZERO_BOOT_HYDRATE_ROWS", 64));
+    const int slots = fnx::fill::arena_slots(mib * (long long) fnx::fill::kFillMiB, row_bytes, max_rows);
+    if (slots <= 0) return false;
+    const size_t bytes = (size_t) slots * (size_t) row_bytes;
+    void* p = nullptr;
+    const cudaError_t err = cudaHostAlloc(&p, bytes, cudaHostAllocDefault);
+    if (err != cudaSuccess || p == nullptr) {
+        cudaGetLastError();   // the refusal is the answer; the pool road still works, and says nothing new
+        std::fprintf(stderr, "fnx: zero boot: card %d could not pin %lld MiB of fill scratch (%s): cold rows keep "
+                             "going through the cold pool\n", c, (long long) (bytes >> 20), cudaGetErrorString(err));
+        return false;
+    }
+    f.buf = (char*) p;
+    const CardBuf* b = (size_t) c < cb_.size() ? cb_[(size_t) c] : nullptr;
+    f.arena.open(f.buf, slots, (int) row_bytes, &fill_scratch_drain, (void*) (intptr_t) (b ? b->dev : 0));
+    std::fprintf(stderr, "fnx: zero boot: card %d cuts cold rows into %lld MiB of pinned fill scratch: %d slots of "
+                         "%lld + %lld bytes (FNX_ZB_FILL_SCRATCH_MIB=%s on a %.1f GiB ceiling, drained when the ring "
+                         "wraps rather than at the batch end)\n", c, (long long) (bytes >> 20), slots,
+                 (long long) w.L[0].gu_e_stride, (long long) w.L[0].down_e_stride,
+                 named && *named ? named : "auto", hard_gib);
+    return true;
+}
+
 // slots [to, from) of card c's arena pool, just given back empty: each takes one of the pool's experts not in a slot,
 // the hottest first (the profile's score), copied in from its host copy (the card idle). Nothing lent then means every
 // expert is in a slot, which the plan's early return relies on (cache_plan, moe.cuh)
@@ -1507,6 +1659,8 @@ void Engine::arena_refill(int c, int from, int to) {
     std::vector<int> owner((size_t) (from - to), -1);
     int no_body = 0;   // slots this refill could not fill because the expert's pair is not there yet
     int from_l3 = 0;   // slots it filled by cutting the expert out of the file into its layer's cold pool (FNX_ZERO_BOOT)
+    int from_scratch = 0;   // ... or straight into the seat, out of the card's own pinned ring (FNX_ZB_FILL_SCRATCH)
+    const bool scratch = zb_fill_scratch_on() && fill_scratch_open(c);
     std::vector<const char*> epg((size_t) NL * NEXP), epd(epg.size());
     ck(cudaMemcpy(epg.data(), ec.ep_gu, epg.size() * sizeof(char*), cudaMemcpyDeviceToHost), "arena: tables");
     ck(cudaMemcpy(epd.data(), ec.ep_dn, epd.size() * sizeof(char*), cudaMemcpyDeviceToHost), "arena: tables");
@@ -1518,20 +1672,29 @@ void Engine::arena_refill(int c, int from, int to) {
         // and claiming the seat anyway would publish a row nobody wrote. Leave the seat empty (its owner stays -1) and
         // leave the expert out of a slot, so it is offered again at the next refill. Off, a full arena means every
         // expert here has an original, so this never fires and the count stays 0.
-        // FNX_ZERO_BOOT: a zero boot made no page-locked pair, so expert_body() cuts the row out of the model's own
-        // mapping (src/l3_pool.hpp), page-locked and bounded, and hands it over pinned: pinned for exactly as long as
-        // the two copies below take, then given back, so the pool's bound can be spent on somebody hotter. A pool that
+        // FNX_ZERO_BOOT: a zero boot made no page-locked pair, so expert_body_fill() (engine.cu:225) cuts the row out
+        // of the model's own mapping -- out of the cold pool when the row is already sitting there READY, out of the
+        // card's own pinned scratch when it is not (FNX_ZB_FILL_SCRATCH) -- and hands it over for exactly as long as
+        // the two copies below take, then gives it back, so the pool's bound can be spent on somebody hotter. A pool that
         // is still building the row, or has no room for one, leaves the seat empty for the next refill rather than
         // publishing a row nobody wrote. Off, this is the same two table reads it always was.
         const char* src_gu = nullptr;
         const char* src_dn = nullptr;
-        fnx::l3::Pool* pool = expert_body(w, i, &src_gu, &src_dn);
+        int fslot = fnx::fill::kNoSlot;
+        fnx::l3::Pool* pool = expert_body_fill(fill_[(size_t) c].arena, scratch, w, i, &src_gu, &src_dn, &fslot);
         if (!src_gu || !src_dn) {
             ++no_body;
             continue;
         }
         ck(cudaMemcpy(at, src_gu, L.gu_e_stride, cudaMemcpyDefault), "arena: refill");
         ck(cudaMemcpy(at + ec.dn_off[p], src_dn, L.down_e_stride, cudaMemcpyDefault), "arena: refill");
+        // cudaMemcpy is synchronous: the card has read every byte of the scratch by the time the call returns, so the
+        // slot is the ring's again right here. That is the one road that never needs the ring to drain itself, and
+        // the reason both roads share one arena instead of two buffers of different sizes.
+        if (fslot >= 0) {
+            fill_[(size_t) c].arena.give_back(fslot);
+            ++from_scratch;
+        }
         if (pool) {
             // Copied into a seat on the card: the room is the pool's again, and NOW is the moment to say so.
             // release()'s default is keep=true, which hands the row straight back and leaves it READY in the bound
@@ -1550,9 +1713,10 @@ void Engine::arena_refill(int c, int from, int to) {
         slot_of[(size_t) i] = s0 + s;
         owner[(size_t) k] = i;
     }
-    if (from_l3 || no_body)
-        std::fprintf(stderr, "fnx: arena: %d of %d slots filled, %d of them cut from the file into the cold pool; %d stayed empty\n",
-                     n - no_body, n, from_l3, no_body);
+    if (from_l3 || from_scratch || no_body)
+        std::fprintf(stderr, "fnx: arena: %d of %d slots filled, %d of them cut from the file into the cold pool, %d"
+                             " cut into the card's fill scratch; %d stayed empty\n",
+                     n - no_body, n, from_l3, from_scratch, no_body);
     ck(cudaMemcpy(ec.ep_gu, epg.data(), epg.size() * sizeof(char*), cudaMemcpyHostToDevice), "arena: tables");
     ck(cudaMemcpy(ec.ep_dn, epd.data(), epd.size() * sizeof(char*), cudaMemcpyHostToDevice), "arena: tables");
     ck(cudaMemcpy(ec.slot_of, slot_of.data(), slot_of.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: slots");
@@ -1613,7 +1777,7 @@ int Engine::zero_hydrate(int max_rows) {
         said_start = true;
         std::fprintf(stderr, "fnx: zero boot: idle refill armed: at most %d seats a quiet boundary, hottest first\n", max_rows);
     }
-    int filled = 0, from_l3 = 0, empty_seats = 0, scanned = 0;
+    int filled = 0, from_l3 = 0, from_scratch = 0, empty_seats = 0, scanned = 0;
     // One window of one card's cache: the seats in it nobody owns, and the owners read back so they can be written
     // once instead of one memcpy per expert.
     struct Win {
@@ -1634,6 +1798,7 @@ int Engine::zero_hydrate(int max_rows) {
         std::vector<Win> wins;
         std::vector<std::pair<int, fnx::l3::Pool*>> held;   // rows read out of the file, released after the copies
         std::vector<std::vector<int>> read_e;           // per layer: which experts came from the file
+        bool fill_ok = false;                           // this card's fill scratch is pinned and in play (M2)
         int put = 0;
     };
     std::vector<Ctx> ctx((size_t) NCARD);
@@ -1650,6 +1815,9 @@ int Engine::zero_hydrate(int max_rows) {
         if (nw <= 0) continue;
         ck(cudaSetDevice(x.b->dev), "set");
         ck(cudaDeviceSynchronize(), "zero boot: hydrate idle");   // the caller is at a quiet boundary: make it real
+        // cudaHostAlloc registers with the current device, so this is where the ring gets pinned -- not from the
+        // candidate loop below, which asks about experts while some other card is current.
+        x.fill_ok = zb_fill_scratch_on() && fill_scratch_open(c);
         ++scanned;
         x.slot_of.assign((size_t) NL * NEXP, -1);
         x.gu.assign((size_t) NL * NEXP, nullptr);
@@ -1718,12 +1886,14 @@ int Engine::zero_hydrate(int max_rows) {
         const char* sgu[NCARD];
         const char* sdn[NCARD];
         fnx::l3::Pool* pool[NCARD];
+        int fslot[NCARD];   // the fill scratch's answer, when the bytes are the card's own (M2: FNX_ZB_FILL_SCRATCH)
         bool ok = true;
         for (int c = 0; c < NCARD; ++c) {
             widx[c] = -1;
             sgu[c] = nullptr;
             sdn[c] = nullptr;
             pool[c] = nullptr;
+            fslot[c] = fnx::fill::kNoSlot;
             Ctx& x = ctx[(size_t) c];
             if (x.slot_of.empty() || x.slot_of[(size_t) i] >= 0) continue;   // this card has it in a seat already
             const int l = i / NEXP;
@@ -1738,7 +1908,7 @@ int Engine::zero_hydrate(int max_rows) {
             }
             const char* g = nullptr;
             const char* d = nullptr;
-            fnx::l3::Pool* pl = expert_body(*x.w, i, &g, &d);
+            fnx::l3::Pool* pl = expert_body_fill(fill_[(size_t) c].arena, x.fill_ok, *x.w, i, &g, &d, &fslot[c]);
             if (!g || !d) {
                 ok = false;
                 break;
@@ -1747,6 +1917,7 @@ int Engine::zero_hydrate(int max_rows) {
             const LayerW& L = x.w->L[(size_t) l];
             if (L.gu_e_stride > ec.dn_off[wn.pool] || ec.dn_off[wn.pool] + L.down_e_stride > ec.slot_bytes[wn.pool]) {
                 if (pl) pl->release(e);   // the row would land outside the slot: give it straight back
+                else if (fslot[c] >= 0) fill_[(size_t) c].arena.give_back(fslot[c]);   // ... and the scratch's too
                 ok = false;
                 break;
             }
@@ -1756,8 +1927,10 @@ int Engine::zero_hydrate(int max_rows) {
             pool[c] = pl;
         }
         if (!ok) {
-            for (int z = 0; z < NCARD; ++z)
+            for (int z = 0; z < NCARD; ++z) {
                 if (pool[z]) pool[z]->release(e);   // the pair waits for its other card: the pool keeps its row
+                else if (fslot[z] >= 0) fill_[(size_t) z].arena.give_back(fslot[z]);   // never copied: the ring has it
+            }
             continue;
         }
         // Second pass: seat it on every card that was missing it. The slot's bytes ride the card's own stream and the
@@ -1771,9 +1944,21 @@ int Engine::zero_hydrate(int max_rows) {
             const LayerW& L = x.w->L[(size_t) (i / NEXP)];
             ck(cudaSetDevice(x.b->dev), "set");
             char* at = ec.pool[p] + (size_t) s * ec.slot_bytes[p];
-            ck(cudaMemcpyAsync(at, sgu[c], L.gu_e_stride, cudaMemcpyDefault, (cudaStream_t) 0), "zero boot: hydrate");
-            ck(cudaMemcpyAsync(at + ec.dn_off[p], sdn[c], L.down_e_stride, cudaMemcpyDefault, (cudaStream_t) 0),
-               "zero boot: hydrate");
+            if (fslot[c] >= 0) {
+                // Both halves of one seat from one slot, and the slot marked in flight before the lock leaves the
+                // block. fill_arena.hpp's drain only frees what was already in flight when it fenced, so "published
+                // before the sync" is the whole contract -- and one row of scratch (the design this replaces) would
+                // have had the next fill overwrite bytes this transfer had not read yet.
+                std::lock_guard<fnx::fill::Arena> hold(fill_[(size_t) c].arena);
+                ck(cudaMemcpyAsync(at, sgu[c], L.gu_e_stride, cudaMemcpyDefault, (cudaStream_t) 0), "zero boot: hydrate");
+                ck(cudaMemcpyAsync(at + ec.dn_off[p], sdn[c], L.down_e_stride, cudaMemcpyDefault, (cudaStream_t) 0),
+                   "zero boot: hydrate");
+                fill_[(size_t) c].arena.publish(fslot[c]);
+            } else {
+                ck(cudaMemcpyAsync(at, sgu[c], L.gu_e_stride, cudaMemcpyDefault, (cudaStream_t) 0), "zero boot: hydrate");
+                ck(cudaMemcpyAsync(at + ec.dn_off[p], sdn[c], L.down_e_stride, cudaMemcpyDefault, (cudaStream_t) 0),
+                   "zero boot: hydrate");
+            }
             x.gu[(size_t) i] = at;
             x.dn[(size_t) i] = at + ec.dn_off[p];
             x.slot_of[(size_t) i] = ec.s0[p] + s;
@@ -1786,6 +1971,11 @@ int Engine::zero_hydrate(int max_rows) {
                 x.held.push_back({e, pool[c]});   // copied out of the pool's pinned row: released after the sync
                 x.read_e[(size_t) (i / NEXP)].push_back(e);
                 ++from_l3;
+            } else if (fslot[c] >= 0) {
+                // The file pages behind a scratch cut are the same pages a pool cut touched, so the drain that hands
+                // them back to the host has to hear about them from this road too (Model::zb_drain_spans).
+                x.read_e[(size_t) (i / NEXP)].push_back(e);
+                ++from_scratch;
             }
         }
         ++put;
@@ -1796,7 +1986,12 @@ int Engine::zero_hydrate(int max_rows) {
         if (!x.w || !x.put) continue;
         ExpertCache& ec = x.w->ec;
         ck(cudaSetDevice(x.b->dev), "set");
+        // fence BEFORE the wait: every scratch slot published at or below this number is one the card has read when
+        // the sync returns, and only those go back. A second thread (an arena refill on the same card) publishing
+        // between the fence and the settle keeps its slot, which is exactly what the generation is for.
+        const unsigned long long fill_gen = fill_[(size_t) c].arena.fence();
         ck(cudaDeviceSynchronize(), "zero boot: hydrate bytes");
+        fill_[(size_t) c].arena.settle(fill_gen);
         // The same reason as the arena refill above: these rows were copied into L1/L2 seats and the sync says the
         // copies are on the card, so a host copy of one is bound spent on a row nobody can ask for. The two asks
         // that ABORT a seat (the stride test, and the pair waiting on its other card) keep the default: those rows

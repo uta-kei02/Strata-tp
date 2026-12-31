@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -435,10 +436,11 @@ constexpr double kPlanGib = 1024.0 * 1024.0 * 1024.0;
 
 // The bytes of this process the kernel cannot take back. NOT VmRSS, NOT memory.current: a clean page cache is
 // reclaimable and MemAvailable already knows it, so folding those bytes into self charges them twice (the review's
-// point, and the reason the old allowance could refuse a start that had room).
-inline unsigned long long self_nonreclaimable_bytes(unsigned long long vm_lck, unsigned long long rss_anon,
-                                                    unsigned long long rss_shmem) {
-    return vm_lck + rss_anon + rss_shmem;
+// point, and the reason the old allowance could refuse a start that had room). The three inputs are the KiB numbers
+// parse_status_kib answers for VmLck / RssAnon / RssShmem; the sum is in bytes, like every other byte count here.
+inline unsigned long long self_nonreclaimable_bytes(unsigned long long vm_lck_kib, unsigned long long rss_anon_kib,
+                                                    unsigned long long rss_shmem_kib) {
+    return (vm_lck_kib + rss_anon_kib + rss_shmem_kib) * 1024ull;   // parse_status_kib answers KiB; this answers bytes
 }
 
 // what the box looks like from the inside at the moment the plan is asked for
@@ -625,6 +627,229 @@ inline unsigned long long plan_lock_two_stage(unsigned long long budget_bytes, c
         total += take;
     }
     return total;
+}
+
+// ------------------------------------------------------------------ reading the box (M2: the planner gets wired up)
+//
+// The parsers take text and the readers take a path: that is the whole separation, and it is what lets the four
+// machines of the design review's table be tested without owning one (the M1 review asked for exactly this, while
+// memlock.hpp:144 and the standing tpopt::meminfo() had the /proc read welded into the arithmetic).
+//
+// memory.max is read from THIS process's own cgroup, because that is the cgroup the launcher's
+// systemd-run -p MemoryMax= really creates (out/run_strata_tp.sh:1085-1086): a cap the engine cannot see is a cap it
+// pays twice - once through the operator's STRATA_TP_MEM_CAP_GIB, once through the scope that kills it.
+
+inline std::string read_small_text(const char* path, std::size_t cap = 1u << 16) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f.is_open()) return std::string();
+    std::string out;
+    char buf[4096];
+    for (;;) {
+        f.read(buf, sizeof buf);
+        const std::streamsize got = f.gcount();
+        if (got <= 0) break;
+        out.append(buf, (size_t) got);
+        if (out.size() >= cap) break;
+    }
+    return out;
+}
+
+// "MemTotal:  66052984832 kB ... MemAvailable:  21193273344 kB" in GiB. False when the text names no MemTotal, which
+// is the same answer an unread file gives: no verdict, and no refusal over a number nobody read.
+inline bool parse_meminfo_gib(const std::string& text, double& total_gib, double& avail_gib) {
+    total_gib = avail_gib = 0.0;
+    std::istringstream f(text);
+    std::string line;
+    while (std::getline(f, line)) {
+        std::istringstream row(line);
+        std::string key;
+        long long val = 0;
+        if (!(row >> key >> val)) continue;   // the unit ("kB") is the third token, and nobody reads it
+        if (key == "MemTotal:") total_gib = (double) val / 1024.0 / 1024.0;
+        else if (key == "MemAvailable:") avail_gib = (double) val / 1024.0 / 1024.0;
+    }
+    return total_gib > 0.0;
+}
+
+// One "Key:   12345 kB" line of /proc/self/status, in KiB; 0 when the text has no such line. VmLck / RssAnon /
+// RssShmem are the three this planner wants: together they are the pages of ours the kernel cannot take back.
+inline unsigned long long parse_status_kib(const std::string& text, const char* key) {
+    std::istringstream f(text);
+    std::string line;
+    const std::string want = std::string(key) + ":";
+    while (std::getline(f, line)) {
+        if (line.compare(0, want.size(), want) != 0) continue;
+        const char* p = line.c_str() + want.size();
+        while (*p == ' ' || *p == '\t') ++p;
+        char* end = nullptr;
+        const unsigned long long v = std::strtoull(p, &end, 10);
+        return end == p ? 0ull : v;   // "VmLck:  0" is a number; a word is not
+    }
+    return 0;
+}
+
+// A cgroup limit file: a byte count, or "max" / "infinity" for no limit. Non-positive means "no cap this planner
+// should honour" - and so does text that does not parse, because a sentinel is not a reason to refuse a boot.
+inline double parse_limit_bytes_gib(const std::string& text) {
+    std::istringstream f(text);
+    std::string word;
+    if (!(f >> word)) return -1.0;
+    if (word == "max" || word == "infinity" || word == "-1") return -1.0;
+    char* end = nullptr;
+    const unsigned long long bytes = std::strtoull(word.c_str(), &end, 10);
+    if (end == word.c_str() || bytes == 0 || bytes == ~0ull) return -1.0;
+    return (double) bytes / kPlanGib;   // a v1 "unlimited" is 2^63-ish and lands above every operator's cap anyway
+}
+
+// This process's cgroup: "0::<path>" on v2, and on v1 one line per controller whose memory line is the one that
+// matters. Empty when nothing names one (a bare box, or a container whose /proc hides it).
+inline std::string self_cgroup_mem_path() {
+    std::istringstream f(read_small_text("/proc/self/cgroup", 1u << 14));
+    std::string line, v2, v1;
+    while (std::getline(f, line)) {
+        if (line.size() >= 3 && line.compare(0, 3, "0::") == 0) { v2 = line.substr(3); break; }
+        const std::size_t at = line.find(":memory:");
+        if (at != std::string::npos && v1.empty()) v1 = line.substr(at + 8);
+    }
+    return !v2.empty() ? v2 : v1;
+}
+
+inline double read_cgroup_limit(const std::string& dir, const char* file) {
+    if (dir.empty() || dir[0] != '/') return 0.0;
+    std::string path = dir;
+    if (path[path.size() - 1] != '/') path += '/';
+    path += file;
+    const std::string text = read_small_text(path.c_str(), 256);
+    if (text.empty()) return 0.0;
+    const double gib = parse_limit_bytes_gib(text);
+    return gib > 0.0 ? gib : 0.0;
+}
+
+inline double cgroup_mem_max_gib() {
+    const std::string rel = self_cgroup_mem_path();
+    if (rel.empty()) return 0.0;
+    const std::string base = rel[0] == '/' ? rel : "/" + rel;
+    double gib = read_cgroup_limit("/sys/fs/cgroup" + base, "memory.max");                    // v2
+    if (gib <= 0.0) gib = read_cgroup_limit("/sys/fs/cgroup/memory" + base, "memory.limit_in_bytes");   // v1
+    return gib;
+}
+
+// The snapshot plan() wants, read from the box this process is standing on right now.
+inline MemSnap read_mem_snap() {
+    MemSnap s;
+    double total = 0.0, avail = 0.0;
+    if (parse_meminfo_gib(read_small_text("/proc/meminfo"), total, avail)) {
+        s.mem_total_gib = total;
+        s.mem_avail_gib = avail;
+    }
+    const std::string st = read_small_text("/proc/self/status", 1u << 20);
+    if (!st.empty()) {
+        const unsigned long long bytes = self_nonreclaimable_bytes(parse_status_kib(st, "VmLck"),
+                                                                  parse_status_kib(st, "RssAnon"),
+                                                                  parse_status_kib(st, "RssShmem"));
+        s.self_nonreclaimable_gib = (double) bytes / kPlanGib;
+    }
+    s.cgroup_mem_max_gib = cgroup_mem_max_gib();
+    return s;
+}
+
+// The operator's hand, read the way every other FNX_* knob is: a word that means auto, a number, or nothing at all.
+// FNX_L3_CAP_MIB and STRATA_TP_MLOCK_MAX_GIB / FNX_MLOCK_MAX_GIB all take "auto"; a negative number keeps the meaning
+// it has always had for the pools (no bound), because that is what zero_boot_seat_test asserts and a classic boot
+// must not move. Text that is neither answers the standing default, never a surprise.
+inline bool plan_word_is_auto(const char* v) {
+    if (v == nullptr) return false;
+    while (*v == ' ' || *v == '\t') ++v;
+    if (*v != 'a' && *v != 'A') return false;
+    const char* w = "auto";
+    for (std::size_t i = 0; w[i] != '\0'; ++i) {
+        const char c = v[i], u = w[i];
+        const char lo = c >= 'A' && c <= 'Z' ? (char) (c + 32) : c;
+        if (lo != u) return false;
+    }
+    // the word and nothing after it: "autostart" is a value someone typed wrong, and a wrong value keeps the standing
+    // default the way every other FNX_* knob does -- answering "auto" for it would move a bound nobody asked to move
+    return v[4] == '\0' || v[4] == ' ' || v[4] == '\t';
+}
+
+inline double plan_env_num(const char* first, const char* second, double dflt) {
+    const char* v = std::getenv(first);
+    if ((v == nullptr || *v == '\0') && second != nullptr) v = std::getenv(second);
+    if (v == nullptr || *v == '\0') return dflt;
+    if (plan_word_is_auto(v)) return -1.0;
+    char* end = nullptr;
+    const double x = std::strtod(v, &end);
+    return end == v ? dflt : x;
+}
+
+inline PlanEnv boot_plan_env() {
+    PlanEnv e;
+    const double cap = plan_env_num("STRATA_TP_MEM_CAP_GIB", "FNX_RAM_LIMIT_GB", 56.0);
+    e.cap_gib = cap > 0.0 ? cap : 56.0;
+    e.mlock_gib = plan_env_num("STRATA_TP_MLOCK_MAX_GIB", "FNX_MLOCK_MAX_GIB", -1.0);
+    e.l3_cap_mib = plan_env_num("FNX_L3_CAP_MIB", nullptr, -1.0);
+    e.strict = tpopt::env_num("FNX_MEM_STRICT", 1.0) != 0.0;
+    return e;
+}
+
+// The boot's one plan, made once and remembered.
+//
+// One moment, because two moments far apart in a load have to answer the same question with the same number: the host
+// RAM ceiling that runs before anything is mapped, and the cold pools that are sized after it - zero_boot.hpp:195-212
+// has made that a rule since the day the pools were born. And because this planner's `self` is invariant to our own
+// locking by construction: an mlock moves a page out of MemAvailable and into VmLck, so `held` and `self` both rise
+// and `others` does not move. Asking early is therefore free, and it is what makes the lock and the ceiling agree.
+// the pair, in one place: a function-local static is not visible to the next function, so a note that writes one and
+// a reader that reads another say nothing to each other (nvcc's #550-D caught exactly that here).
+inline ModelSnap& model_snap_state() {
+    static ModelSnap snap;
+    return snap;
+}
+inline std::mutex& model_snap_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+inline void note_model_tables(double tok_gib, double ple_gib, int ncard) {
+    std::lock_guard<std::mutex> lk(model_snap_mutex());
+    ModelSnap& snap = model_snap_state();
+    snap.tok_embd_gib = tok_gib > 0.0 ? tok_gib : 0.0;
+    snap.ple_gib = ple_gib > 0.0 ? ple_gib : 0.0;
+    snap.ncard = ncard > 0 ? ncard : 1;
+}
+
+inline ModelSnap model_tables() {
+    std::lock_guard<std::mutex> lk(model_snap_mutex());
+    return model_snap_state();
+}
+
+// The plan as the box looks like it, memoised on the first call; `refresh` asks for a fresh look.
+inline const Plan& boot_plan(bool refresh = false) {
+    static std::mutex mu;
+    static Plan p;
+    static bool made = false;
+    std::lock_guard<std::mutex> lk(mu);
+    if (!made || refresh) {
+        p = plan(read_mem_snap(), model_tables(), boot_plan_env());
+        made = true;
+    }
+    return p;
+}
+
+// The pools' bound in MiB per card as the plan decided it. 0 means the plan could not read the box, and a caller with
+// no number of its own then keeps the default it has always had.
+inline long long boot_l3_cap_mib() {
+    const Plan& p = boot_plan();
+    if (!p.known || p.l3_per_card <= 0.0) return 0;
+    return (long long) p.l3_per_card;   // the knob is whole MiB, and a bound is a bound: floor, never round up
+}
+
+// The lock ceiling the plan can pay for, in GiB. This is the answer for a run with no launcher and therefore no
+// RLIMIT_MEMLOCK to inherit: the same arithmetic, said as a cap instead of as a plan.
+inline double boot_mlock_cap_gib() {
+    const Plan& p = boot_plan();
+    if (!p.known) return -1.0;
+    return p.mlock;
 }
 
 }  // namespace mem
