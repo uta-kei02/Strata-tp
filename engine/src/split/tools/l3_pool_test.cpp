@@ -1032,6 +1032,174 @@ static void t15_copies_and_evictions_in_the_same_bound() {
     }
 }
 
+// 16 ------------------------- a seat fill offers its row back the moment the copies are done
+//
+//  The boot that seated 24,456 L1 rows also spent the pools' whole bound on them. engine.cu's arena refill and its
+//  zero hydrate both cut a row out of the pool, cudaMemcpy it into a seat on the card, and handed the reference back
+//  with release()'s DEFAULT -- keep=true, which decrements the count and returns without ever looking at the bound
+//  (l3_pool.hpp:291-295). The bytes have lived in VRAM since that copy, so the host was holding a duplicate of a row
+//  nobody can ask for: on the 8010 on 2026-12-31 the pools read 16,088 ready rows filling 16,383 MiB while the
+//  tier's fills found only 3,422 rows of the ~37,000 they wanted, in 39 layers out of 48
+//  (logs/tmp/s8z_b1c_systest.log:71 / :79 / :82). Both seat fills now say keep=false, and this case is the contract
+//  that change rests on: below the bound it changes nothing at all, at the bound the row the fill just seated is the
+//  one that leaves, and a row another reader is still holding may never be the one that leaves.
+static void t16_a_seated_row_is_offered_back_immediately() {
+    for (int road = 0; road < 2; ++road) {
+        const bool fast = (road == 0);
+        const std::string w = std::string("16 ") + (fast ? "fast pin" : "lock road");
+        const std::size_t bound_rows = 4;
+        std::vector<char> dst(kRow, 0);
+
+        // (a) below the bound: the same give-back as keep=true. A row with room around it evicts nobody, which is
+        //     what the lock-free early return promises -- so a seat fill on a cold pool pays no lock and no drop.
+        {
+            Src src;
+            Al al;
+            auto p = make_pool(src, al, kExperts, bound_rows * kRow, kRow);
+            p.set_fast_pin(fast);
+            const char* r0 = ask(p, 0, nullptr);
+            check(r0 != nullptr, w + ": a: the fill asked for its row the ordinary way");
+            if (r0) {
+                std::memcpy(dst.data(), r0, kRow);
+                (void) matches(dst.data(), 0, w + ": a");
+            }
+            p.release(0, /*keep=*/false);
+            const fnx::l3::Stats s0 = p.stats();
+            check(s0.built == 1 && s0.dropped == 0, w + ": a: below the bound a keep=false throws nothing out");
+            check(p.state_of(0) == fnx::l3::Pool::READY, w + ": a: and a row with room around it stays put");
+            check(s0.pinned_rows == 0, w + ": a: the reference came back, once and whole");
+        }
+
+        // (b) the bound is full: build, copy, give back -- the exact shape of the two seat fills -- once with the
+        //     old keep=true and once with keep=false, so the difference being graded is the give-back and nothing
+        //     else. Three of the four rows the decode was holding have to survive either way: a seat fill sweeps
+        //     the row it came in for, not a layer of somebody else's working set.
+        int survivors = -1;
+        auto seat_fill = [&](bool keep) -> std::pair<int, unsigned long long> {
+            Src src;
+            Al al;
+            auto q = make_pool(src, al, kExperts, bound_rows * kRow, kRow);
+            q.set_fast_pin(fast);
+            for (int e = 0; e < (int) bound_rows; ++e) {
+                const char* r = ask(q, e, nullptr);
+                check(r != nullptr, w + ": b: the bound fills with the decode's rows");
+                if (r) q.release(e);   // keep=true: what the decode did is not what this case is about
+            }
+            const char* seat = ask(q, (int) bound_rows, nullptr);
+            check(seat != nullptr, w + ": b: a fifth row still gets seated, by taking one that was free to go");
+            std::vector<char> buf(kRow, 0);
+            if (seat) {
+                std::memcpy(buf.data(), seat, kRow);
+                (void) matches(buf.data(), (int) bound_rows, w + ": b");
+            }
+            const fnx::l3::Stats seated = q.stats();
+            check(seated.built == bound_rows + 1, w + ": b: the seat arrived, and it cost exactly one build");
+            if (seat) q.release((int) bound_rows, keep);
+            const fnx::l3::Stats after = q.stats();
+            check(after.built == seated.built, w + ": b: the give-back built nothing");
+            check(after.pinned_rows == 0, w + ": b: and left no reference behind on the way out");
+            int alive = 0;
+            for (int e = 0; e < (int) bound_rows; ++e)
+                if (q.state_of(e) == fnx::l3::Pool::READY) ++alive;
+            survivors = alive;
+            check(after.mapped_bytes <= bound_rows * kRow, w + ": b: the bound never grew past what it was");
+            return {q.state_of((int) bound_rows), after.dropped - seated.dropped};
+        };
+        const std::pair<int, unsigned long long> kept = seat_fill(true);
+        check(kept.first == fnx::l3::Pool::READY && kept.second == 0,
+              w + ": b: the old keep=true kept a host copy of bytes that are on the card now -- that is the bug");
+        const std::pair<int, unsigned long long> dropped = seat_fill(false);
+        check(dropped.first != fnx::l3::Pool::READY,
+              w + ": b: keep=false takes the row it just seated out of the bound, where it belongs");
+        check(dropped.second == 1,
+              w + ": b: exactly one row leaves, the one it came for, and the eviction that made room is already paid for");
+        check(survivors >= (int) bound_rows - 2,
+              w + ": b: the rows the decode was holding mostly survive -- at most one was the victim that made room");
+
+        // (c) a row another reader is still holding is never the victim of a keep=false. The count goes first and
+        //     the state and the drop after it, so a reader mid-way through a copy cannot lose the bytes under it.
+        {
+            Src src;
+            Al al;
+            auto p = make_pool(src, al, kExperts, bound_rows * kRow, kRow);
+            p.set_fast_pin(fast);
+            const char* held = nullptr;
+            check(p.ensure(7, &held) == (int) fnx::l3::OK && held, w + ": c: one reader pins row 7");
+            check(p.ensure(7, nullptr) == (int) fnx::l3::OK, w + ": c: a second ask for the same row answers too");
+            p.release(7, /*keep=*/false);   // the second asker lets go: the first one is still reading
+            check(p.state_of(7) == fnx::l3::Pool::READY, w + ": c: and the row the other reader holds survives it");
+            (void) matches(held, 7, w + ": after the other reader let go");
+            p.release(7);
+        }
+        verdict("t16 a seated row is offered back immediately");
+    }
+}
+
+// 17 ------------------------- a filtered miss still stands up in the operator's line
+//
+//  `fnx: l3: pool: ... found N of M rows already here` is how an operator sees whether B-1 / B-1c is worth anything,
+//  and M is this pool's own peek hits plus peek misses. A caller that filters with ready_mask() before it ever peeks
+//  makes its misses INVISIBLE: the 2026-12-31 grow bench printed `found 49626 of 49626` -- a flawless rate -- for a
+//  tier fill that answered 3.45 GiB of the ~37 GiB it wanted, because src/l2_pf.cu walks the file for every row the
+//  mask refused and never calls peek() for one of them (logs/tmp/s8z_b1c_systest.log:82 / :103). The prompt pass
+//  needs no such help (its cut peeks every row, hit or miss), so note_mask_misses() is the tier's way of reporting
+//  the refusals its filter took away -- and it must be a counter and nothing else.
+static void t17_a_filtered_miss_still_counts() {
+    Src src;
+    Al al;
+    auto p = make_pool(src, al, kExperts, 8 * kRow, kRow);
+    std::vector<char> dst(kRow, 0);
+
+    // the shape of one fill: eight rows wanted, four of them already here
+    for (int e = 0; e < 4; ++e) {
+        const char* r = ask(p, e, nullptr);
+        check(r != nullptr, "17: the decode built the first four rows the ordinary way");
+        if (r) p.release(e);
+    }
+    const fnx::l3::Stats before_mask = p.stats();
+    check(before_mask.peek_hits == 0 && before_mask.peek_miss == 0,
+          "17: building rows is not a look, and peek counted nothing for it");
+
+    int experts[8];
+    unsigned char here[8];
+    for (int e = 0; e < 8; ++e) experts[e] = e;
+    const int hits = p.ready_mask(experts, here, 8);
+    check(hits == 4, "17: the mask found the four rows that are here, and no others");
+    const fnx::l3::Stats after_mask = p.stats();
+    check(after_mask.peek_hits == 0 && after_mask.peek_miss == 0,
+          "17: the mask itself counts nothing -- a filter is not a look, and that is what made M wrong");
+
+    unsigned long long refusals = 0;
+    for (int e = 0; e < 8; ++e) {
+        if (here[e]) {
+            check(p.copy_if_ready(e, dst.data(), kRow), "17: a mask hit is copied out of the pool, and peek counts it");
+            (void) matches(dst.data(), e, "17: a mask hit");
+        } else {
+            ++refusals;   // the file answers this one, and peek() is never asked
+        }
+    }
+    check(refusals == 4, "17: four rows went to the file");
+    p.note_mask_misses(refusals);
+
+    const fnx::l3::Stats s = p.stats();
+    check(s.peek_hits == 4, "17: the hits stand exactly as peek() counted them");
+    check(s.peek_miss == 4, "17: and the refusals stand beside them: `found 4 of 8`, not `found 4 of 4`");
+    check(s.built == 4 && s.dropped == 0 && s.mapped_bytes == 4 * kRow,
+          "17: counting changes nothing about the bytes -- no build, no drop, no chunk mapped");
+
+    const fnx::l3::Stats before_zero = p.stats();
+    p.note_mask_misses(0);
+    const fnx::l3::Stats after_zero = p.stats();
+    check(before_zero.peek_hits == after_zero.peek_hits && before_zero.peek_miss == after_zero.peek_miss,
+          "17: note_mask_misses(0) moves nothing");
+    check(p.copy_if_ready(0, dst.data(), kRow), "17: a held row answers a second copy too");
+    (void) matches(dst.data(), 0, "17: a second copy of a held row");
+    const fnx::l3::Stats twice = p.stats();
+    check(twice.peek_hits == 5 && twice.peek_miss == 4,
+          "17: a row the filter already counted is counted once per look, never twice on either side");
+    verdict("t17 a filtered miss still counts");
+}
+
 int main() {
     t1_states();
     t2_refusals();
@@ -1048,6 +1216,8 @@ int main() {
     t13_fast_pin_under_eight_threads();
     t14_a_fill_copies_the_pool_instead_of_walking_the_file();
     t15_copies_and_evictions_in_the_same_bound();
+    t16_a_seated_row_is_offered_back_immediately();
+    t17_a_filtered_miss_still_counts();
     if (fails) {
         std::printf("l3_pool_test: %d FAIL\n", fails);
         return 1;

@@ -2461,10 +2461,21 @@ static bool fill_slot(int q) {
     const bool tier_pool = fnx::zero_boot() && any_geo && fnx::seat::zb_pf_direct();
     std::vector<unsigned char> pool_hit;   // one byte per piece of this layer: this slice's row is in its pool now
     std::vector<Piece> need;               // the pieces that still have to walk the model's mapping
-    unsigned long long file_bytes = geo_bytes;
+    // What the FILE has to answer for this layer, and nothing else. On the pool road a READY row never touches the
+    // mapping, so the honest ruler starts at zero and only the misses below are added to it: seeding it with
+    // geo_bytes priced every hit a second time and left the prewarm line reading 33.70 GiB in 218.7 ms (154 GiB/s,
+    // which no platter of this machine's gives) next to a fill that took 3.45 GiB out of page-locked RAM
+    // (logs/tmp/s8z_b1c_systest.log:81/:82). Off the road -- FNX_ZB_PF_DIRECT=0, or a classic boot with no pool to
+    // ask -- the ruler is what it always was: every streamed row of this layer.
+    unsigned long long file_bytes = tier_pool ? 0ULL : geo_bytes;
     if (tier_pool) {
         pool_hit.assign(qv.size(), 0);
         need.reserve(qv.size());
+        // Every 0 the mask answers is a look at this pool that the pool refused, and the cut below never asks
+        // peek() for it -- so the refusal is reported here, on the pool that was asked, or the `found N of M` line
+        // reads as a perfect hit rate (l3_pool.hpp::note_mask_misses). A layer's pieces carry one pool per card,
+        // so the two cards' refusals stay on their own pools instead of landing on whichever one came first.
+        std::vector<std::pair<fnx::l3::Pool*, unsigned long long>> mask_miss;
         for (std::size_t k = 0; k < qv.size(); ++k) {
             const Piece& pc = qv[k];
             if (!pc.geo) continue;   // a page-locked original names no bytes of the file, and no pool row
@@ -2475,8 +2486,15 @@ static bool fill_slot(int q) {
             if (!here) {
                 need.push_back(pc);
                 file_bytes += (unsigned long long) pc.len;
+                if (pc.pool) {
+                    bool seen = false;
+                    for (auto& m : mask_miss)
+                        if (m.first == pc.pool) { ++m.second; seen = true; break; }
+                    if (!seen) mask_miss.push_back({pc.pool, 1ULL});
+                }
             }
         }
+        for (const auto& m : mask_miss) m.first->note_mask_misses(m.second);
     }
     // What the pool answered, so the pass can say so. The fan-out below runs the same helper on several threads, so
     // the two tallies are relaxed counters: they exist for the ruler and for nothing that decides a byte. The time

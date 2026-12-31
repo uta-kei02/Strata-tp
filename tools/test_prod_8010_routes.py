@@ -43,7 +43,7 @@ DEPLOY = os.path.join(SCRIPTS, "deploy_prod_8010_grow.sh")
 CTL = os.path.join(SCRIPTS, "prod_8010_ctl.sh")
 
 STAGE_BIN = os.path.join(WORK, "logs", "tmp", "gatec_step1", "stage_strata", "engine", "strata-split-2-sm75")
-STAGE_MD5 = "f65dbe60c31d7c710f5c9f175b624efa"                   # logs/tmp/s8z_b1c_gateB.txt（Step 8z B-1c の host 側だけ。SASS 0 行差分）
+STAGE_MD5 = "6d6f1ee1bf8e3f1d75761008e8bd7256"                   # logs/tmp/s8z_b1cfix_gateB.txt（Step 8z B-1c fix の host 側だけ。SASS 0 行差分）
 GROW_DEFAULT_KNOBS = {"FNX_ZERO_BOOT_HYDRATE_ROWS": "1024",
                       "FNX_L3_CAP_MIB": "8192",
                       "FNX_L2_DYN_FILE_N": "256",
@@ -730,6 +730,56 @@ class ControllerPlanTestCase(unittest.TestCase):
         for eng in sorted(GROW_DEFAULT_KNOBS):
             self.assertIn("-u %s" % eng, classic_plan, "classic inherits %s\n%s" % (eng, classic_plan))
             self.assertNotIn("%s=" % eng, classic_plan, "classic is still being told %s\n%s" % (eng, classic_plan))
+
+    def test_the_relay_frame_is_said_to_the_launcher_and_not_only_to_the_environment(self):
+        """FNX_L2_DYN_N has to be named on the command line, or the production conf answers 64.
+
+        out/run_strata_tp.sh decides L2_DYN_N in three steps: the environment (:167), then the conf (:388, and
+        the production conf reads `L2_DYN_N = 64` at :99), then the command line (:472). So the grow default
+        FNX_L2_DYN_N=256 went back down to 64 on the 8010 the moment it was launched from the production tree --
+        the same "the plan said 256, the machine did 64 pairs" that l2_offload.hpp:75-79 caused from the other
+        side. The controller does not touch the conf (it is the operator's file); it wins with --l2-dyn-n.
+        A number named below the default has to win, a name emptied has to send neither the flag nor the
+        variable so the conf's answer stands, and a signed value has to be environment-only because
+        run_strata_tp.sh:428's need_int refuses a sign -- with the plan saying which one happened. Classic gets
+        neither, exactly like every other zero-boot answer.
+        """
+        def plan_of(out, needle):
+            return [one for one in out.splitlines() if needle in one and "setsid" in one][0]
+
+        plain = self.ctl("start", "zeroboot-grow", "--dry-run")
+        self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+        self.assertIn("--l2-dyn-n 256", plan_of(plain.stdout, "run_strata_tp.sh"),
+                      "grow's frame never reached the launcher's own argument")
+
+        over = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L2_DYN_N": "128"})
+        self.assertEqual(over.returncode, 0, over.stdout + over.stderr)
+        over_plan = plan_of(over.stdout, "run_strata_tp.sh")
+        self.assertIn("--l2-dyn-n 128", over_plan, "the operator's frame lost to grow's default\n%s" % over_plan)
+        self.assertNotIn("--l2-dyn-n 256", over_plan)
+        self.assertIn("FNX_L2_DYN_N=128", over_plan, "the same number has to reach run.json's env too")
+
+        emptied = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L2_DYN_N": ""})
+        self.assertEqual(emptied.returncode, 0, emptied.stdout + emptied.stderr)
+        empty_plan = plan_of(emptied.stdout, "run_strata_tp.sh")
+        self.assertNotIn("--l2-dyn-n", empty_plan,
+                         "an emptied knob must leave the conf and the engine alone\n%s" % empty_plan)
+        self.assertNotIn("FNX_L2_DYN_N=", empty_plan)
+
+        signed = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L2_DYN_N": "-1"})
+        self.assertEqual(signed.returncode, 0, signed.stdout + signed.stderr)
+        signed_plan = plan_of(signed.stdout, "run_strata_tp.sh")
+        self.assertNotIn("--l2-dyn-n", signed_plan,
+                         "run_strata_tp.sh:428 would refuse a sign and take the launch down\n%s" % signed_plan)
+        self.assertIn("FNX_L2_DYN_N=-1", signed_plan, "the environment still carries what the operator named")
+        self.assertIn("run_strata_tp.sh:428", signed.stdout,
+                      "the plan has to say why the flag is missing, not leave it quiet")
+
+        classic = self.ctl("start", "classic", "--dry-run")
+        self.assertEqual(classic.returncode, 0, classic.stdout + classic.stderr)
+        classic_plan = [one for one in classic.stdout.splitlines() if "run_strata_prod_8010.sh" in one][0]
+        self.assertNotIn("--l2-dyn-n", classic_plan, "classic is being told a frame it never learned")
+        self.assertIn("-u FNX_L2_DYN_N", classic_plan)
 
     def test_the_step8z_retreat_and_measure_knobs_are_wired(self):
         """Step 8z B-1 / B-4: the retreat switches and the measuring knobs are named-only for grow.

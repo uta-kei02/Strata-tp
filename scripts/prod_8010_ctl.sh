@@ -39,6 +39,13 @@
 #                                                       载っているのに 64 pairs 止まり）。総枠が FILE_N を食う側なので、両方を
 #                                                       256 に揃えて初めて 256 行が動く。64 pairs の実測 p50 7.4-8.5 ms なので
 #                                                       4 倍でも境界停止は約 31-34 ms = round 単価と同オーダー）
+#                                                       注意（2026-12-31 実測）: このノブは環境変数だけでは本番へ届かない。
+#                                                       out/run_strata_tp.sh は env（:167）→ strata_tp.prod.conf（:388 が
+#                                                       conf の `L2_DYN_N = 64`（:99）で env を上書き）→ CLI 引数
+#                                                       （:472）の順で値を決めるため、FNX_L2_DYN_N=256 を渡しても 64 に
+#                                                       戻された。conf には触れないので、grow 起動では start_grow() が
+#                                                       --l2-dyn-n で同じ値を CLI からも渡す。明示空のときは CLI も
+#                                                       env も送らず、conf / エンジン既定へ従う。
 #   Step 8z B-1 / B-4 で増えたノブと同じ流儀で、内訳測定用も名前を渡したときだけ載せる（未設定 = エンジン既定不変）:
 #     ZB_PF_DIRECT      -> FNX_ZB_PF_DIRECT          （grow でも未設定 = エンジン既定 1。0 で Prefill を従来の cold pool 経由へ即戻し）
 #     L3_FAST_PIN       -> FNX_L3_FAST_PIN           （grow でも未設定 = エンジン既定 1。0 で l3_pool の lock-free pin /
@@ -88,7 +95,7 @@ LOOP_LOG="${LOOP_LOG:-$STATE_DIR/grow_loop.log}"
 TOOLS="$REPO/tools"
 PY="${STRATA_TP_PYTHON:-/run/media/utamaru/SSD-PUTU3C/strata_env/venv/bin/python3}"
 
-GROW_BIN_MD5="${GROW_BIN_MD5:-f65dbe60c31d7c710f5c9f175b624efa}"    # logs/tmp/s8z_b1c_gateB.txt（Step 8z B-1c の host 側だけ。SASS は 0 行差分）
+GROW_BIN_MD5="${GROW_BIN_MD5:-6d6f1ee1bf8e3f1d75761008e8bd7256}"    # logs/tmp/s8z_b1cfix_gateB.txt（Step 8z B-1c fix の host 側だけ。SASS は 0 行差分）
 GROW_SEATS="${GROW_SEATS:-24:370,40:449,27:311,44:402,3:78,15:494}" # logs/tmp/s8b18_loop/live/engine_online.log で実発火
 GROW_RANK="${GROW_RANK:-1}"
 # FNX_ZB_SWAP_FLOOR_MIB の C++ 既定は Step 2A-1 で「増分判定」になった（zero_boot.hpp:478-530 の parse_swap_gate:
@@ -480,6 +487,17 @@ start_grow() {
     check_grow_deploy
     grow_env
     [ -n "${GROW_PF_STAGE_MIB:-}" ] && extra+=(--pf-stage-mib "$GROW_PF_STAGE_MIB")
+    # FNX_L2_DYN_N を CLI でも渡す（上の doc と同じ理由）。conf の 64 が env に勝つので、env だけの起動では
+    # 「PLAN には 256、実機は 64 pairs」のままになる。数値（0 以上）だけ CLI へ出し、符号つき（撤退の流儀で
+    # -1 を渡す運用者向け）は run_strata_tp.sh:428 の need_int が弾くため env のままにして事実を残す。
+    # 明示空（L2_DYN_N=""）は grow_env が FNX_* を出さないのと同じで、CLI も送らない。
+    case "${L2_DYN_N:-}" in
+        ''|*[!0-9]*)
+            if [ -n "${L2_DYN_N:-}" ]; then
+                say "[note] L2_DYN_N=${L2_DYN_N} は --l2-dyn-n で送れない値です（run_strata_tp.sh:428 が符号を弾く）: FNX_L2_DYN_N だけで起動します"
+            fi ;;
+        *) extra+=(--l2-dyn-n "$L2_DYN_N") ;;
+    esac
     say "PLAN: setsid nohup env -u CUDA_LAUNCH_BLOCKING ${GROW_ENV[*]} $LAUNCHER --port $PROD_PORT --l2-gpu 0 --l2-pf 1 --l2-dec 1 ${extra[*]-} >> $GROW_LOG 2>&1 &"
     if [ "$DRY" = 1 ]; then
         say "PLAN: /health=200 -> L2FOLD armed=1 -> L8TAP armed=1 を確認（$_GROW_HEALTH_WAIT_S_DESC）"

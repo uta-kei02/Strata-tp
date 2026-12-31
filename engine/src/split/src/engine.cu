@@ -1533,7 +1533,16 @@ void Engine::arena_refill(int c, int from, int to) {
         ck(cudaMemcpy(at, src_gu, L.gu_e_stride, cudaMemcpyDefault), "arena: refill");
         ck(cudaMemcpy(at + ec.dn_off[p], src_dn, L.down_e_stride, cudaMemcpyDefault), "arena: refill");
         if (pool) {
-            pool->release(i % NEXP);   // copied: the room is the pool's again
+            // Copied into a seat on the card: the room is the pool's again, and NOW is the moment to say so.
+            // release()'s default is keep=true, which hands the row straight back and leaves it READY in the bound
+            // -- a host duplicate of bytes that live in VRAM from here on, and the reason a 2026-12-31 grow boot
+            // reached 27,900 built / 16,088 ready on a 16,383 MiB bound whose rows the tier then could not use:
+            // the arena and the hydrate seats had already spent it on themselves, so the prompt's and the tier's
+            // asks found 3,422 of their ~37,000 rows (logs/tmp/s8z_b1c_systest.log:71/:79/:82). keep=false offers
+            // the row as an eviction candidate the instant the copies are done: below the bound it changes nothing
+            // (l3_pool.hpp:295 returns without a lock), and at the bound it is the coldest possible offer, because
+            // a seated row is one the decode will not ask for until something replaces the seat.
+            pool->release(i % NEXP, /*keep=*/false);
             ++from_l3;
         }
         epg[(size_t) i] = at;
@@ -1788,7 +1797,11 @@ int Engine::zero_hydrate(int max_rows) {
         ExpertCache& ec = x.w->ec;
         ck(cudaSetDevice(x.b->dev), "set");
         ck(cudaDeviceSynchronize(), "zero boot: hydrate bytes");
-        for (const std::pair<int, fnx::l3::Pool*>& h : x.held) h.second->release(h.first);
+        // The same reason as the arena refill above: these rows were copied into L1/L2 seats and the sync says the
+        // copies are on the card, so a host copy of one is bound spent on a row nobody can ask for. The two asks
+        // that ABORT a seat (the stride test, and the pair waiting on its other card) keep the default: those rows
+        // never landed anywhere, and the next refill will want them.
+        for (const std::pair<int, fnx::l3::Pool*>& h : x.held) h.second->release(h.first, /*keep=*/false);
         x.held.clear();
         ck(cudaMemcpy(ec.ep_gu, x.gu.data(), x.gu.size() * sizeof(char*), cudaMemcpyHostToDevice), "zero boot: tables");
         ck(cudaMemcpy(ec.ep_dn, x.dn.data(), x.dn.size() * sizeof(char*), cudaMemcpyHostToDevice), "zero boot: tables");

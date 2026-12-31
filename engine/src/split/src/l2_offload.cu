@@ -3748,9 +3748,14 @@ void note_route_counts(Model& m, const unsigned* counts, size_t n)
             // these pools before walking the file: the prompt pass's cold rows (B-1b), and since B-1c the tier
             // stream's slot rows too (src/l2_pf.cu) -- which is why the same bench that printed
             // "prompt found 0 of 0 rows already here" beside "l2pf: slot rows prewarmed from the file 18.57 GiB"
-            // now says what was really found. With the filters in, the rows counted in a walk in front of the cut
-            // are only the misses, so hits rising and the prewarm bytes falling is the win, and hits staying at zero
-            // while `built` climbs says the decode never got in front of the prompt at all. `refused` alone
+            // now says what was really found. What makes M honest is two different habits, one per road: the prompt
+            // pass peeks EVERY row of its cut, hit or miss (src/prefill.cu:2017 and :2214), so both halves of the
+            // tally arrive by themselves; the tier's fill throws the misses away in front of peek() to save the walk,
+            // and reports them with l3_pool.hpp::note_mask_misses() so they still stand up in M. They did not used
+            // to: a filtered miss was invisible, and the line printed "found 49626 of 49626" -- a perfect rate for a
+            // fill that answered 3.45 GiB of the ~37 GiB it wanted out of RAM (logs/tmp/s8z_b1c_systest.log:103).
+            // So: hits rising while the prewarm bytes fall is the win, and hits staying at zero while `built` climbs
+            // says the pool is holding rows nobody asked for -- a seated duplicate, not a working set. `refused` alone
             // could not tell an operator anything useful (5,737,245 of them in one run, no reason attached): the
             // three-way split says whether the bound is too small (room), whether the file cannot answer (source) or
             // whether threads are simply beating each other to the same row (building).

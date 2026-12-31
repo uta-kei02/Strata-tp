@@ -371,6 +371,17 @@ public:
         return hits;
     }
 
+    // A ready_mask() that answered 0 IS a look this caller made and this pool refused -- and the caller will NOT ask
+    // peek() afterwards, because the filter exists precisely so the cut never walks peek for it. Without this, the one
+    // line that reports the pools counts only the rows that reached peek() and prints `found 49626 of 49626`: a 100%
+    // hit rate for a fill that answered 3.45 GiB of the 37 GiB it needed out of RAM (logs/tmp/s8z_b1c_systest.log
+    // :82 / :103). The mask's own hits need nothing here -- peek() counts them when the copy claims the row -- so a
+    // row is counted once and never twice. The prompt pass does not need this either: its cut peeks EVERY row, hit
+    // or not (src/prefill.cu:2017 and :2214), so its half of that tally was already honest.
+    void note_mask_misses(unsigned long long n) {
+        if (n) ct_.peek_miss.fetch_add(n, std::memory_order_relaxed);
+    }
+
     // Step 8z B-1c: the tier's streamed fill asks the same question in the shape it actually needs -- here is a
     // line, put this row's bytes into it if they are already sitting in this pool's page-locked RAM. One look, one
     // copy, one give-back: peek() pins the row so no eviction can move it under the copy, and release() hands it
