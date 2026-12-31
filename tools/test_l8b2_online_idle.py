@@ -1625,7 +1625,22 @@ class Adoption(unittest.TestCase):
         row = self._adopted_row(promoted["ledger"])
         self.assertEqual(row["bank"], "${L8B2_OUT}/adopted/gen_0001/%s-0000.bank128" % self.PREFIX,
                          "a row still naming the temp leaf is a row the next cycle overwrites")
-        self.assertEqual(row["base"], "${ZB128_L8_OUT}/adopted/gen_0001/%s-id.bank128" % self.PREFIX)
+        # The identity base does NOT travel. Its digest was folded over the reference STRING the ledger carried
+        # (delta_decode.hpp:185-195), and the engine asks with that same string (engine.cu:2838-2845), so rebasing
+        # `base=` onto a copy is enough to refuse every row -- which is what the grow run of 2026-12-31 lost
+        # gen_0001 and gen_0002 to (grow log 5777-5784: `delta fold ... 6 refused`, tier registry 0 rows).
+        self.assertEqual(row["base"], "${ZB128_L8_OUT}/%s-id.bank128" % self.PREFIX,
+                         "an adopted row that re-points its base re-folds a digest the bytes never moved")
+        self.assertEqual(row["digest"], "0123456789abcdef",
+                         "an adopt that copied a bank also has to leave the digest it certified alone")
+        self.assertEqual([one["ref"] for one in promoted["bases"]],
+                         ["${ZB128_L8_OUT}/%s-id.bank128" % self.PREFIX],
+                         "the cycle has to record which original leaf its adopted row still leans on")
+        self.assertEqual([one["path"] for one in promoted["bases"]],
+                         [os.path.join(out_dir, "base", "%s-id.bank128" % self.PREFIX)])
+        self.assertFalse(os.path.isdir(os.path.join(out_dir, "base", "adopted", "gen_0001")),
+                         "a second copy of the identity bank is bytes nobody folds against -- the production "
+                         "run grew 1.6 GiB of them for a digest nothing was reading")
         for key, leaf in (("bank", "%s-0000.bank128" % self.PREFIX), ("base", "%s-id.bank128" % self.PREFIX)):
             copied = oi.resolve_ledger_ref(row[key], out_dir)
             self.assertTrue(copied and os.path.exists(copied),
@@ -1645,6 +1660,10 @@ class Adoption(unittest.TestCase):
         for key, leaf in (("bank", "%s-0000.bank128" % self.PREFIX), ("base", "%s-id.bank128" % self.PREFIX)):
             self.assertTrue(os.path.exists(oi.resolve_ledger_ref(row[key], out_dir)),
                             "%s disappeared with the temp files: the loaded difference is now a missing file" % key)
+        # and it was the RULE that kept it, not the caller remembering: this sweep was handed no protect list at all
+        self.assertIn("%s-id.bank128" % self.PREFIX, gone["protected"],
+                      "the base leaf sits in the very directory the next cycle sweeps -- adopted_protected is the "
+                      "only reason a rollback or a restart still finds the row it was certified against")
 
     def test_a_passing_cycle_with_keep_on_pass_reloads_the_adopted_ledger(self):
         """The adopt is not the copy: it is the engine reading the copy, so the LAST reload names the generation."""
@@ -1727,6 +1746,181 @@ class Adoption(unittest.TestCase):
         self.assertEqual(world.state["reloads"][-1]["ledger"], world.rollback_ledger)
         self.assertEqual(doc["reload_gen_final"], 2)
         self.assertEqual(doc["final_health"]["health"], 200, "landing is a reload, never a restart")
+
+
+class RepairedAdoptedBaseRefs(unittest.TestCase):
+    """The damage the `base=` rebase left on the production drive, and the one desk command that undoes it.
+
+    Every adopted generation the grow route wrote up to 2026-12-31 refused all six of its rows at the reload. The
+    improvement behind them was real -- `l2: dyn: fired decode 31,318 / 32,444`, two `promotes` -- but the tier
+    registry came back with 0 rows (grow log 5777-5784), because the old `promote_cycle` re-based `base=` onto
+    `<out>/base/adopted/gen_NNNN/` and the digest a delta carries is folded over that reference STRING
+    (delta_decode.hpp:185-195, asked with the ledger's own text at engine.cu:2838-2845). Same bytes, different
+    digest, total refusal. The fix is in `promote_cycle`; these tests pin what it owes the drive it already wrote:
+    a dry repair that writes nothing, an applied repair that keeps the digest, a base leaf the sweep had already
+    taken back restored byte-for-byte out of the generation's own copy, and a fail-closed refusal to rewrite a
+    ledger nothing on the drive can answer -- all of it without an engine, a port or a card."""
+
+    LEAF = "l8b2-24-370-0000.bank128"
+    BASE = "l8b2-24-370-id.bank128"
+    DIGEST = "2e0f364fcf95d7c1"
+    BROKEN = ("layer=24 expert=370 row=1 tag=LOWRANK_DELTA bank=${L8B2_OUT}/adopted/gen_0002/%s "
+              "base=${ZB128_L8_OUT}/adopted/gen_0002/%s digest=%s\n")
+
+    def _generation(self, base_leaf_on_drive=True):
+        """One generation exactly as the broken code wrote it: banks copied, base copied, `base=` rebased."""
+        out_dir = os.path.join(_tmp("l8b2o-repair-"), "live")
+        gen = os.path.join(out_dir, "adopted", "gen_0002")
+        gen_base = os.path.join(out_dir, "base", "adopted", "gen_0002")
+        for folder in (gen, gen_base, os.path.join(out_dir, "base")):
+            os.makedirs(folder, exist_ok=True)
+        payloads = {}
+        for folder, name in ((gen, self.LEAF), (gen, self.LEAF + ".idx"),
+                             (gen_base, self.BASE), (gen_base, self.BASE + ".idx")):
+            body = ("%s|" % name).encode("utf-8") * 32
+            with open(os.path.join(folder, name), "wb") as writer:
+                writer.write(body)
+            payloads[name] = body
+        ledger = os.path.join(gen, oi.ADOPTED_LEDGER_NAME)
+        with open(ledger, "w", encoding="utf-8") as writer:
+            writer.write(self.BROKEN % (self.LEAF, self.BASE, self.DIGEST))
+        if base_leaf_on_drive:
+            body = ("%s|" % self.BASE).encode("utf-8") * 32
+            with open(os.path.join(out_dir, "base", self.BASE), "wb") as writer:
+                writer.write(body)
+            payloads[self.BASE] = body
+        return out_dir, ledger, payloads
+
+    @staticmethod
+    def _row(path):
+        with open(path, encoding="utf-8") as reader:
+            rows = [one.strip() for one in reader.read().splitlines() if one.strip() and not one.startswith("#")]
+        assert len(rows) == 1, rows
+        return dict(one.split("=", 1) for one in rows[0].split())
+
+    def test_un_rebase_base_ref_only_moves_an_adopted_sub_path(self):
+        self.assertEqual(oi.un_rebase_base_ref("${ZB128_L8_OUT}/adopted/gen_0002/%s" % self.BASE),
+                         "${ZB128_L8_OUT}/%s" % self.BASE)
+        for untouched in ("${ZB128_L8_OUT}/%s" % self.BASE,
+                          "${ZB128_L8_OUT}/adopted/gen_x/%s" % self.BASE,
+                          "${ZB128_L8_OUT}/base/adopted/gen_0002/%s" % self.BASE,
+                          "${ZB128_L8_OUT}/adopted/gen_0002",
+                          "/an/absolute/leaf.bank128", ""):
+            self.assertEqual(oi.un_rebase_base_ref(untouched), untouched,
+                             "a repair that guesses at a reference it does not recognise is a second opinion nobody asked for")
+
+    def test_a_dry_repair_names_the_repoint_and_writes_nothing(self):
+        out_dir, ledger, _payloads = self._generation()
+        with open(ledger, encoding="utf-8") as reader:
+            before = reader.read()
+        report = oi.repair_adopted_ledgers(out_dir)
+        self.assertEqual(report["problems"], [], report["problems"])
+        self.assertEqual(report["missing"], [], report["missing"])
+        one = report["ledgers"][0]
+        self.assertEqual(one["generation"], "gen_0002")
+        self.assertEqual((one["rows"], one["refs_fixed"]), (1, 1), report)
+        self.assertEqual(one["restored"], [], "the leaf is on the drive: a repair only re-points at it")
+        self.assertFalse(one["applied"])
+        with open(ledger, encoding="utf-8") as reader:
+            self.assertEqual(reader.read(), before, "a dry repair wrote the ledger")
+        self.assertFalse(os.path.exists(ledger + ".bak_base_ref"))
+        done = run_cli("--repair-adopted", "--out-dir", out_dir)
+        self.assertEqual(done.returncode, 0, done.stdout[-400:] + done.stderr[-400:])
+        doc = json.loads(done.stdout)
+        self.assertEqual([one["refs_fixed"] for one in doc["ledgers"]], [1])
+        stale = doc["stale_base_copies"]
+        self.assertEqual([one["generation"] for one in stale], ["gen_0002"],
+                         "the copies a repaired ledger no longer names are dead weight the operator should see")
+        self.assertEqual((stale[0]["dir"], stale[0]["banks"]),
+                         (os.path.join(out_dir, "base", "adopted", "gen_0002"), 1), stale)
+        self.assertGreater(stale[0]["bytes"], 0, stale)
+
+    def test_an_applied_repair_points_at_the_original_leaf_and_keeps_the_digest(self):
+        out_dir, ledger, _payloads = self._generation()
+        report = oi.repair_adopted_ledgers(out_dir, apply_changes=True)
+        self.assertEqual(report["problems"], [], report["problems"])
+        self.assertEqual(report["missing"], [], report["missing"])
+        row = self._row(ledger)
+        self.assertEqual(row["base"], "${ZB128_L8_OUT}/%s" % self.BASE,
+                         "the repaired row must name the leaf its digest was folded from")
+        self.assertEqual(row["bank"], "${L8B2_OUT}/adopted/gen_0002/%s" % self.LEAF,
+                         "the DELTA bank keeps its adopted place: that ref was never the problem")
+        self.assertEqual(row["digest"], self.DIGEST,
+                         "a repair that moved the digest would be a second refusal, not a fix")
+        self.assertTrue(os.path.exists(ledger + ".bak_base_ref"),
+                        "the text a repair replaced has to stay readable next to it")
+        self.assertEqual(oi.repair_adopted_ledgers(out_dir)["ledgers"][0]["refs_fixed"], 0,
+                         "a repaired ledger must not stay a thing that needs repairing")
+        self.assertTrue(os.path.exists(oi.resolve_ledger_ref(row["base"], out_dir)))
+
+    def test_an_applied_repair_restores_a_base_leaf_the_sweep_took_back(self):
+        """The production shape: the next cycle's sweep already deleted `<out>/base/<leaf>` (03:17, 2026-12-31)."""
+        out_dir, ledger, payloads = self._generation(base_leaf_on_drive=False)
+        report = oi.repair_adopted_ledgers(out_dir, apply_changes=True)
+        one = report["ledgers"][0]
+        self.assertEqual(one["refs_fixed"], 1, report)
+        self.assertEqual([row["copied"] for row in one["restored"]], [True],
+                         "the leaf had to come back out of the generation's own copy")
+        restored = os.path.join(out_dir, "base", self.BASE)
+        with open(restored, "rb") as reader:
+            self.assertEqual(reader.read(), payloads[self.BASE],
+                             "the restored leaf is not byte for byte the row the encoder folded")
+        self.assertTrue(os.path.exists(restored + ".idx"),
+                        "a base leaf without its index is a refusal at the next plan (delta_decode.hpp)")
+        self.assertEqual(self._row(ledger)["base"], "${ZB128_L8_OUT}/%s" % self.BASE)
+        gone = oi.sweep(out_dir, os.path.join(out_dir, "tap"))
+        self.assertTrue(os.path.exists(restored),
+                        "the next cycle's sweep took straight back the leaf this repair just restored: %s"
+                        % gone["removed"])
+
+    def test_a_repair_never_rewrites_a_ledger_whose_base_nothing_can_answer(self):
+        out_dir, ledger, _payloads = self._generation(base_leaf_on_drive=False)
+        for name in (self.BASE, self.BASE + ".idx"):
+            os.remove(os.path.join(out_dir, "base", "adopted", "gen_0002", name))
+        with open(ledger, encoding="utf-8") as reader:
+            before = reader.read()
+        report = oi.repair_adopted_ledgers(out_dir, apply_changes=True)
+        # `missing` IS the fail-closed signal: the repair says which leaf it could not answer and leaves the text
+        # alone rather than writing a reference the reload would refuse all the same. `main` turns it into rc=1.
+        self.assertEqual(len(report["missing"]), 1, report)
+        self.assertEqual(report["missing"][0]["path"], os.path.join(out_dir, "base", self.BASE), report)
+        with open(ledger, encoding="utf-8") as reader:
+            self.assertEqual(reader.read(), before, "the fail-closed repair rewrote the text anyway")
+        self.assertFalse(os.path.exists(ledger + ".bak_base_ref"))
+        done = run_cli("--repair-adopted", "--out-dir", out_dir)
+        self.assertEqual(done.returncode, 1,
+                         "an unrecoverable generation is an exit code, not a success line\n%s" % done.stdout[-400:])
+        self.assertEqual(len(json.loads(done.stdout)["missing"]), 1)
+
+    def test_adopted_protected_names_every_file_a_generation_still_needs(self):
+        """Protection follows the ledger's own words -- which is why repairing the words protects the leaf.
+
+        On the broken shape the generation protects `<out>/base/adopted/gen_NNNN/<leaf>`: the file the broken
+        ledger names, not the one a decode actually needs. Once the reference is put back, `adopted_protected`
+        guards `<out>/base/<leaf>` -- the leaf that sits in the very directory the NEXT cycle sweeps."""
+        out_dir, _ledger, _payloads = self._generation()
+        self.assertIn(os.path.abspath(os.path.join(out_dir, "base", "adopted", "gen_0002", self.BASE)),
+                      set(os.path.abspath(one) for one in oi.adopted_protected(out_dir)),
+                      "a broken ledger protects the copy it names, and nothing else")
+        self.assertEqual(oi.repair_adopted_ledgers(out_dir, apply_changes=True)["missing"], [])
+        protected = set(os.path.abspath(one) for one in oi.adopted_protected(out_dir))
+        for folder, name in ((os.path.join(out_dir, "adopted", "gen_0002"), self.LEAF),
+                             (os.path.join(out_dir, "adopted", "gen_0002"), self.LEAF + ".idx"),
+                             (os.path.join(out_dir, "base"), self.BASE),
+                             (os.path.join(out_dir, "base"), self.BASE + ".idx")):
+            self.assertIn(os.path.abspath(os.path.join(folder, name)), protected,
+                          "%s is named by an adopted ledger, so the sweep may not reach it" % name)
+        gone = oi.sweep(out_dir, os.path.join(out_dir, "tap"))
+        self.assertEqual(gone["removed"], [], "a sweep with nothing disposable removed something: %s"
+                         % gone["removed"])
+
+    def test_a_repair_boots_nothing_and_asks_no_port(self):
+        """The command has to work while 8010 is running the broken generation -- no engine, no socket, no card."""
+        out_dir, _ledger, _payloads = self._generation()
+        done = run_cli("--repair-adopted", "--out-dir", out_dir, "--base-url", "http://127.0.0.1:1")
+        self.assertEqual(done.returncode, 0, done.stdout[-400:] + done.stderr[-400:])
+        self.assertNotIn("health", done.stdout, "a desk command that phoned a port would be a port nobody asked for")
+
 
 
 if __name__ == "__main__":

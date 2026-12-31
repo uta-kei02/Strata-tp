@@ -29,11 +29,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <condition_variable>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <vector>
 
 #include "load_trace.hpp"   // FNX_LOAD_TRACE: one named counter for the rows this pool actually cut
+#include "env.hpp"          // FNX_L3_FAST_PIN: read whole, or the engine names the value and keeps the default
 
 namespace fnx {
 namespace l3 {
@@ -68,6 +70,13 @@ struct Alloc {
 struct Stats {
     unsigned long long built = 0, dropped = 0, refused = 0, size_mismatch = 0, pins = 0, pin_retries = 0;
     unsigned long long waits = 0;  // asks that went to sleep rather than take "later" for an answer
+    // Step 8z B-1b's ruler: how many of a prompt's rows were already sitting here (so the file walk skipped them) and
+    // how many it had to cut. `refused` stays the one number the engine's error lines count; these three say WHICH of
+    // the three ways an ask is refused moved it, because "the pool is full" and "the file has no such row" and
+    // "someone else is mid-build" want opposite answers from an operator (logs/tmp/s8z_readme_systest_snapshot.txt
+    // shows 1,199,102 built against 1,191,096 dropped and 5,737,245 refused with nothing saying which was which).
+    unsigned long long peek_hits = 0, peek_miss = 0;
+    unsigned long long refused_building = 0, refused_room = 0, refused_source = 0;
     std::size_t chunks = 0, mapped_bytes = 0, cap_bytes = 0, row_bytes = 0;
     int ready_rows = 0, building_rows = 0, pinned_rows = 0, free_rows = 0;
 };
@@ -77,6 +86,8 @@ struct Stats {
 struct Counters {
     std::atomic<unsigned long long> built{0}, dropped{0}, refused{0}, size_mismatch{0}, pins{0}, pin_retries{0};
     std::atomic<unsigned long long> waits{0};
+    std::atomic<unsigned long long> peek_hits{0}, peek_miss{0};
+    std::atomic<unsigned long long> refused_building{0}, refused_room{0}, refused_source{0};
     void snap(Stats& s) const {
         s.built = built.load(std::memory_order_relaxed);
         s.dropped = dropped.load(std::memory_order_relaxed);
@@ -85,15 +96,48 @@ struct Counters {
         s.pins = pins.load(std::memory_order_relaxed);
         s.pin_retries = pin_retries.load(std::memory_order_relaxed);
         s.waits = waits.load(std::memory_order_relaxed);
+        s.peek_hits = peek_hits.load(std::memory_order_relaxed);
+        s.peek_miss = peek_miss.load(std::memory_order_relaxed);
+        s.refused_building = refused_building.load(std::memory_order_relaxed);
+        s.refused_room = refused_room.load(std::memory_order_relaxed);
+        s.refused_source = refused_source.load(std::memory_order_relaxed);
     }
 };
+
+// FNX_L3_FAST_PIN (ON by default): may the two hottest pool operations skip the mutex and the shared LRU clock?
+//
+//   * a reference taken on a row somebody already holds no longer advances the pool's LRU clock. The clock is
+//     advisory ("an advisory order, so relaxed is enough", below) and its only reader is pick_victim_locked; a row
+//     that starts being held still moves it, and a row the pool builds moves it, so the ORDER of first-touch -- the
+//     thing an LRU victim pick is actually for -- is untouched. What goes away is one seq_cst read-modify-write on a
+//     single shared line per ask, which under FNX_ZERO_BOOT is per COLUMN SLICE: the 8010 grow run's CPU Hybrid TP
+//     workers ask again for the same row FNX_TP_GU_STEP-slices per expert per phase (engine.cu:743, :832), and a
+//     row the pool is out of room for is built again in phase 2 exactly as it was in phase 1.
+//   * handing a reference back with keep=false takes the lock only when the bound is actually mapped full, which is
+//     the only case where letting go evicts anybody. mapped_at_ is the mirror of that one number, updated under the
+//     lock; a mirror that lags low defers a drop nobody is waiting for, and the authoritative check still runs under
+//     the lock when the mirror says full.
+//
+// Read once for the life of the process, like every other FNX_* switch; 0 is the pre-Step-8z road, lock for lock, and
+// an unparseable value keeps ON the way the other knobs do. A desk drives both roads in one process through
+// Pool::set_fast_pin(), because the knob itself is only read here.
+inline bool fast_pin() {
+    static const bool v = []() {
+        try {
+            return env_int("FNX_L3_FAST_PIN", 1) != 0;
+        } catch (const std::exception&) {
+            return true;
+        }
+    }();
+    return v;
+}
 
 class Pool {
 public:
     enum : unsigned char { ABSENT = 0, BUILDING = 1, READY = 2 };
 
     Pool(const Source& src, const Alloc& alloc, int n_experts, std::size_t cap_bytes, std::size_t chunk_bytes)
-        : src_(src), alloc_(alloc), cap_bytes_(cap_bytes), chunk_bytes_(chunk_bytes) {
+        : src_(src), alloc_(alloc), cap_bytes_(cap_bytes), chunk_bytes_(chunk_bytes), fast_pin_(fast_pin()) {
         if (chunk_bytes_ == 0) chunk_bytes_ = cap_bytes_;  // no chunk size named: one chunk is the whole bound
         if (n_experts < 0) n_experts = 0;
         nexp_ = n_experts;
@@ -105,6 +149,14 @@ public:
     }
     Pool(const Pool&) = delete;
     Pool& operator=(const Pool&) = delete;
+
+    // FNX_L3_FAST_PIN for THIS pool. The engine takes the knob's answer once, at construction, like every other
+    // FNX_* switch, and the two hot paths below read this member so neither of them touches a function-local static
+    // or the environment per ask. A desk needs both roads in one process (the knob is read once per process
+    // otherwise a test could only ever drive one of them), so it calls this -- before the first thread asks, because
+    // it is a plain bool read by every worker and written by none.
+    void set_fast_pin(bool on) { fast_pin_ = on; }
+    bool fast_pin_on() const { return fast_pin_; }
 
     // Ask for expert `expert`. OK answers a pinned row; anything else leaves *out null and says why. A REFUSED row
     // stays ABSENT, so a later ask can still build it once the room or the source comes back.
@@ -139,6 +191,7 @@ private:
         if (out) *out = nullptr;
         if (expert < 0 || expert >= nexp_ || !src_.fill || !src_.row_bytes) {
             ct_.refused.fetch_add(1, std::memory_order_relaxed);
+            ct_.refused_source.fetch_add(1, std::memory_order_relaxed);
             return REFUSED;
         }
         Slot& s = slots_[(std::size_t) expert];
@@ -159,6 +212,7 @@ private:
         unsigned char st = s.st.load(std::memory_order_acquire);
         if (st == BUILDING) {
             ct_.refused.fetch_add(1, std::memory_order_relaxed);  // someone is on it; the answer is "later", not "never"
+            ct_.refused_building.fetch_add(1, std::memory_order_relaxed);
             return BUILDING;
         }
         if (st == READY) {
@@ -175,6 +229,10 @@ private:
         unsigned char expect = ABSENT;
         if (!s.st.compare_exchange_strong(expect, BUILDING, std::memory_order_acq_rel, std::memory_order_acquire)) {
             ct_.refused.fetch_add(1, std::memory_order_relaxed);
+            // A lost CAS against BUILDING is the same "later"; one against READY is a drop caught mid-flight, which
+            // has no bucket of its own -- which is why the three reason counts sum to LESS THAN OR EQUAL to refused,
+            // and never to more.
+            if (expect == BUILDING) ct_.refused_building.fetch_add(1, std::memory_order_relaxed);
             return (expect == BUILDING) ? (int) fnx::l3::BUILDING : (int) fnx::l3::REFUSED;
         }
 
@@ -184,6 +242,10 @@ private:
             s.st.store(ABSENT, std::memory_order_release);
             cv_.notify_all();  // under the lock: anyone asleep on this row asks again instead of sleeping on
             ct_.refused.fetch_add(1, std::memory_order_relaxed);
+            // no free row, no room in the bound and no victim anybody was willing to let go. A row refused for its
+            // SHAPE lands here too and counts in size_mismatch as well: that one is the precise answer, this one is
+            // the honest umbrella.
+            ct_.refused_room.fetch_add(1, std::memory_order_relaxed);
             return REFUSED;
         }
         lk.unlock();
@@ -202,6 +264,7 @@ private:
             s.st.store(ABSENT, std::memory_order_release);
             cv_.notify_all();  // the claim is gone: a sleeper may build it itself, or learn the file cannot answer
             ct_.refused.fetch_add(1, std::memory_order_relaxed);
+            ct_.refused_source.fetch_add(1, std::memory_order_relaxed);
             return REFUSED;
         }
         s.addr.store((uintptr_t) dst, std::memory_order_relaxed);
@@ -230,6 +293,14 @@ public:
         Slot& s = slots_[(std::size_t) expert];
         if (s.ref.fetch_sub(1, std::memory_order_acq_rel) <= 0) s.ref.fetch_add(1, std::memory_order_relaxed);
         if (keep) return;
+        // FNX_L3_FAST_PIN: below the bound a keep=false evicts nobody, which is the very first thing the path under
+        // the lock says -- so when the mirror says there is room, the lock is pure contention on a pool the decode is
+        // asking through a hundred times a token. mapped_at_ mirrors mapped_bytes_, is written under mu_ and never
+        // moves down while the pool lives (a chunk is only unmapped when the pool dies), so the one way it can
+        // disagree with the truth is by lagging LOW: that defers a drop that would have evicted nobody, until an ask
+        // that fills the bound writes the mirror and the drop happens on the next reference back. It can never lag
+        // HIGH, and when it says full the authoritative check under the lock still runs.
+        if (fast_pin_ && mapped_at_.load(std::memory_order_relaxed) < cap_bytes_) return;
         std::lock_guard<std::mutex> lk(mu_);
         if (mapped_bytes_ < cap_bytes_) return;   // the bound is not full: keeping the row evicts nobody
         // the same pair the eviction path uses: the state first, then the count, so a reader that pinned the row a
@@ -254,18 +325,91 @@ public:
     // never hands the pool a reason to evict something the decode is living on.
     int peek(int expert, const char** out) {
         if (out) *out = nullptr;
-        if (expert < 0 || expert >= nexp_) return REFUSED;
+        if (expert < 0 || expert >= nexp_) {
+            ct_.peek_miss.fetch_add(1, std::memory_order_relaxed);
+            return REFUSED;
+        }
         Slot& s = slots_[(std::size_t) expert];
         // the same four tries ensure_now() gives a row: a pin that loses against a drop is normal, and the address
         // comes out of the pin rather than out of a second look at s.addr (the run/20261227-201539 lesson)
         for (int i = 0; i < 4; ++i) {
             uintptr_t a = 0;
             if (try_pin(s, &a)) {
+                ct_.peek_hits.fetch_add(1, std::memory_order_relaxed);
                 if (out) *out = (const char*) a;
                 return OK;
             }
         }
+        ct_.peek_miss.fetch_add(1, std::memory_order_relaxed);  // not here: cut it out of the file, and say so
         return REFUSED;
+    }
+
+    // Step 8z B-1b: which of these rows are ALREADY here, answered without taking one reference. `experts[i]` in,
+    // `flags[i]` out (1 = READY right now, 0 = not here, and an expert outside the tensors answers 0); the return is
+    // how many answered 1.
+    //
+    // The prompt pass asks this BEFORE it walks the file, so a row the decode is already holding in page-locked RAM
+    // never gets read out of the mapping a second time for nobody: FNX_ZB_PF_DIRECT cut every promised row straight
+    // into its stage, but the warm-up in front of it walked every one of them regardless (touch_row(), prefill.cu's
+    // zb_warm_experts), which is a layer of ~400 rows x ~1 MiB of the model pushed through the page cache per pass on
+    // top of the row the pool is about to hand over (logs/tmp/s8z_readme_systest_snapshot.txt: 585,728 rows a card
+    // out of the file while these same pools held 6,539 rows of the same layers).
+    //
+    // It is a filter and never an address to copy from -- which is exactly why it takes no reference. A prompt pass
+    // that pinned every READY row of its layer would pin the whole bound (FNX_L3_CAP_MIB is one ~85 MiB slice a
+    // layer, ~83 rows at 4,096), take_row_locked would find every row held, and the decode sharing this pool would be
+    // REFUSED and answer zeros (engine.cu's "neither RAM nor the file could give them"). A row that leaves the pool
+    // between this look and the caller's own peek() loses nothing but the file read it was going to make anyway.
+    int ready_mask(const int* experts, unsigned char* flags, int n) const {
+        int hits = 0;
+        for (int i = 0; i < n; ++i) {
+            const int e = experts[i];
+            const bool r = (e >= 0 && e < nexp_ && slots_[(std::size_t) e].st.load(std::memory_order_acquire) == READY);
+            flags[i] = r ? 1 : 0;
+            hits += r ? 1 : 0;
+        }
+        return hits;
+    }
+
+    // A ready_mask() that answered 0 IS a look this caller made and this pool refused -- and the caller will NOT ask
+    // peek() afterwards, because the filter exists precisely so the cut never walks peek for it. Without this, the one
+    // line that reports the pools counts only the rows that reached peek() and prints `found 49626 of 49626`: a 100%
+    // hit rate for a fill that answered 3.45 GiB of the 37 GiB it needed out of RAM (logs/tmp/s8z_b1c_systest.log
+    // :82 / :103). The mask's own hits need nothing here -- peek() counts them when the copy claims the row -- so a
+    // row is counted once and never twice. The prompt pass does not need this either: its cut peeks EVERY row, hit
+    // or not (src/prefill.cu:2017 and :2214), so its half of that tally was already honest.
+    void note_mask_misses(unsigned long long n) {
+        if (n) ct_.peek_miss.fetch_add(n, std::memory_order_relaxed);
+    }
+
+    // Step 8z B-1c: the tier's streamed fill asks the same question in the shape it actually needs -- here is a
+    // line, put this row's bytes into it if they are already sitting in this pool's page-locked RAM. One look, one
+    // copy, one give-back: peek() pins the row so no eviction can move it under the copy, and release() hands it
+    // back with keep=true so a fill is never the reason the decode loses a row it is living on.
+    //
+    // Why the tier asks at all: under FNX_ZERO_BOOT a streamed expert has no page-locked original, so every row a
+    // layer streams walked the model's mapping -- logs/tmp/s8z_b1bd1_bench.log with B-1b already in shows
+    // "l2pf: slot rows prewarmed from the file 18.57 GiB/pass" (92.86 GiB and 7,191.8 ms on a cold long-A) while
+    // these same 96 pools held 16,088 ready rows and the prompt line said "0 of 0", because the rows a prefill
+    // filters out are the prefill's own cold rows and the tier's slot rows never went near the pool. The bytes in
+    // front of the copy are the whole cost here: a pool row arrives at memory speed, the same row out of a cold
+    // mapping arrives at 1.37 GiB/s across four threads (l2_pf.cu:2417-2421).
+    //
+    // False is a real answer, not a failure: the row is not here, or its width is not the caller's buffer, and the
+    // caller cuts it out of the file exactly as it always did. Nothing is claimed, no chunk is mapped, no victim is
+    // picked -- so this can sit in front of a hot copy loop without spending the bound the decode owns.
+    bool copy_if_ready(int expert, char* dst, std::size_t len) {
+        if (!dst || len == 0) return false;
+        const char* row = nullptr;
+        if (peek(expert, &row) != (int) OK || !row) return false;   // peek() counted the hit or the miss
+        // A READY row had its width fixed by the first build (take_row_locked, under mu_), and every row of one
+        // pool is that same width; the acquire inside try_pin() is what makes the value visible to this thread.
+        // A caller whose buffer is any other width is asking a shape this engine does not have, and writing an
+        // unmeasured number of bytes into someone else's page-locked line is worse than saying no.
+        const bool exact = (len == row_bytes_);
+        if (exact) std::memcpy(dst, row, len);
+        release(expert);   // keep = true: the bytes are the file's, and this pool's bound stays the decode's
+        return exact;
     }
 
     // for a desk: the state a row is in, right now
@@ -321,12 +465,23 @@ private:
     bool try_pin(Slot& s, uintptr_t* addr) {
         if (addr) *addr = 0;
         if (s.st.load(std::memory_order_seq_cst) != READY) return false;
-        s.ref.fetch_add(1, std::memory_order_seq_cst);
+        const int was = s.ref.fetch_add(1, std::memory_order_seq_cst);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (s.st.load(std::memory_order_seq_cst) == READY) {
             const uintptr_t a = s.addr.load(std::memory_order_acquire);
             if (a) {  // READY with no address means a drop is mid-flight: lose it and let the caller ask again
-                s.stamp.store(clock_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+                // FNX_L3_FAST_PIN: a row somebody is ALREADY holding does not need this ask to move the LRU clock --
+                // the row is un-evictable for as long as anyone holds it, so the stamp that matters is the one written
+                // when it became holdable and the one written when the last holder let go. The reference and the
+                // stamp still both move; only the shared-line read-modify-write becomes a read, which is the whole
+                // point: under FNX_ZERO_BOOT this function runs once per column slice of every missed expert in every
+                // CPU Hybrid TP round (engine.cu:743 and :832 hand the same row to FNX_TP_GU_STEP tasks), and every
+                // one of those asks was pulling this pool's clock line into a different core.
+                // FNX_L3_FAST_PIN=0 keeps the fetch_add, exactly as it was.
+                if (fast_pin_ && was != 0)
+                    s.stamp.store(clock_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+                else
+                    s.stamp.store(clock_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
                 ct_.pins.fetch_add(1, std::memory_order_relaxed);
                 if (addr) *addr = a;
                 return true;
@@ -399,6 +554,7 @@ private:
             if (!p) break;                 // the allocator says no; a held row may still be given back below
             chunks_.push_back({p, want});
             mapped_bytes_ += want;
+            mapped_at_.store(mapped_bytes_, std::memory_order_relaxed);  // the lock-free look in release() reads this
             const std::size_t rows = want / row_bytes_;
             if (!rows) break;              // a chunk smaller than a row answers nothing
             for (std::size_t r = rows; r-- > 0;)
@@ -422,6 +578,8 @@ private:
     Source src_;
     Alloc alloc_;
     std::size_t cap_bytes_ = 0, chunk_bytes_ = 0, row_bytes_ = 0, mapped_bytes_ = 0;
+    // the FNX_L3_FAST_PIN mirror of mapped_bytes_, above: written only under mu_, read lock-free by release()
+    std::atomic<std::size_t> mapped_at_{0};
     int nexp_ = 0;
     std::atomic<unsigned long long> clock_{0};  // LRU clock: an advisory order, so relaxed is enough
     mutable std::mutex mu_;
@@ -431,6 +589,7 @@ private:
     std::vector<char*> free_rows_;
     Stats st_;  // the shape fields of a snapshot; the moving counts live in ct_
     Counters ct_;
+    bool fast_pin_ = true;  // FNX_L3_FAST_PIN, read once at construction; a desk flips it before its threads start
 };
 
 }  // namespace l3

@@ -90,6 +90,74 @@ fnx::l3::Pool* cold_pair(const CardW& w, int l, int e, bool must, const char** g
     return cp->pool.get();
 }
 
+// Step 8z D-1 (FNX_L3_FAST_PIN, on): one pinned cold row, held by one CPU Hybrid TP worker for the whole round.
+//
+// gate|up and down are the SAME row of the SAME expert, and cold_pair() is what hands them over as one pair -- yet
+// before this, a worker took its reference in phase 1, handed it straight back, and asked for that same row a second
+// time in phase 2. On a pool whose bound is smaller than one round's fan-out that second ask is a second cut out of
+// the model's file: the 8010 grow run of 2026-12-31 measured FNX_L3_CAP_MIB=4096 at one ~85 MiB slice = ~83 rows a
+// layer per card while a decode round asks for ~92 (logs/tmp/s8z_post_b1b4_gap_audit.md), so a row released at the
+// end of phase 1 was the very row pick_victim_locked() offered up, and l3_pool's own line showed 1,389,651 built
+// against 1,389,651 dropped in a single look. Holding it across the barrier instead is the same row, the same
+// addresses, and no file read at all.
+//
+// Why holding it is safe:
+//   * the number of rows held at once does not grow. One worker holds at most one row at any moment, which is what
+//     phase 1 already means; the barrier between the two phases cannot push the held count above the worker count,
+//     so a pool that could answer phase 1 can answer phase 2;
+//   * no wait can cycle. A mandatory ask sleeps on the builder of the row it wants, and a builder fills OUTSIDE the
+//     pool lock and needs no other row to finish -- it never asks this worker to give anything back;
+//   * the reference is handed back before p2_done is counted, so by the time the manager moves on the pool is exactly
+//     as unheld as it was between rounds before this change;
+//   * the destructor is the net: an expert the file cannot answer, a `continue` past a bad index, or a throw on the
+//     way out all leave no reference behind.
+//
+// FNX_L3_FAST_PIN=0 puts every reference back exactly where the old code put it (after the slice that read it), and
+// with FNX_ZERO_BOOT off nothing here is reached at all: cold_pair() has no caller.
+struct ColdRowHold {
+    fnx::l3::Pool* pool = nullptr;
+    int l = -1, e = -1;
+    const char* gu = nullptr;
+    const char* dn = nullptr;
+    bool built = false;  // did THIS call cut this row out of the file, or was it already here?
+    ColdRowHold() = default;  // declaring the copy operations below would otherwise take the default one away
+    ~ColdRowHold() { give_back(); }
+    ColdRowHold(const ColdRowHold&) = delete;
+    ColdRowHold& operator=(const ColdRowHold&) = delete;
+    void give_back() {
+        if (pool && e >= 0) pool->release(e);  // keep=true: where the row goes next is the pool's decision
+        pool = nullptr;
+        l = -1;
+        e = -1;
+        gu = nullptr;
+        dn = nullptr;
+        built = false;
+    }
+    bool holds(int nl, int ne) const { return pool != nullptr && l == nl && e == ne; }
+    // the row for (nl, ne), pinned: the one it already holds if that is the same row, otherwise the old one back and
+    // this one asked for. false only when the row genuinely cannot be had, in which case nothing is held.
+    bool ask(const CardW& w, int nl, int ne) {
+        if (holds(nl, ne)) {
+            built = false;  // the row was cut once, by whoever asked first; a reuse never counts a second read
+            return true;
+        }
+        give_back();
+        gu = dn = nullptr;
+        pool = cold_pair(w, nl, ne, true, &gu, &dn, &built);
+        if (!pool) {
+            l = -1;
+            e = -1;
+            gu = nullptr;
+            dn = nullptr;
+            built = false;
+            return false;
+        }
+        l = nl;
+        e = ne;
+        return true;
+    }
+};
+
 // Where an expert's bytes are right now, for a copy into a slot: the pair the loader page-locked, or -- under
 // FNX_ZERO_BOOT, which never made one -- the row this call cuts out of the file. Returns the cold pool that holds the
 // row when it answered from there, so the caller releases it the moment its copies are done; null when the answer is
@@ -698,6 +766,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                     // One row per worker, made once before the first round; the knob cannot move, so neither can this.
                     const bool f16 = merge_fp16();
                     const bool zb_moe = fnx::zero_boot();
+                    // Step 8z D-1: may a worker keep the cold row it cut until the round that needed it is done? Read
+                    // once here, beside the two switches above, for the same reason they are read here: the knob does
+                    // not move while the run does, so neither does this. Off, every reference goes back where the
+                    // slice that read it ended, exactly as it always did.
+                    const bool l3_hold = zb_moe && fnx::l3::fast_pin();
                     // FNX_ZERO_BOOT, again: a warm-up pass routes experts nobody asked for and throws the answer away,
                     // so under a zero boot the rows it would cut out of the model's file are cut for nothing -- and cut
                     // twice over, because the pool's bound is smaller than one layer's fan-out and the rows the warm-up
@@ -736,6 +809,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                         const int total_items = ppool->total_items;
                         const int gu_chunks = ppool->gu_chunks_per_item;
                         const int total_gu_tasks = total_items * gu_chunks;
+                        // Step 8z D-1: the one cold row this worker is reading, from the ask in phase 1 through the
+                        // ask in phase 2 that needs the same row's other half. It is scoped to the round, and handed
+                        // back below before p2_done is counted, so the pool is just as unheld between rounds as it
+                        // was before -- and a worker never holds more than one row, which is what it already did.
+                        ColdRowHold hold;
                         if (l >= 0 && l < NL && n_miss > 0 && fmt_ok[(size_t) l]) {
                             const auto& fmt = fmts[(size_t) l];
                             const size_t half_gu = w.L[(size_t) l].gu_e_stride / 2;
@@ -772,12 +850,15 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                                 fnx::l3::Pool* pool = nullptr;
                                 bool cut = false;   // did this task read the row, or find it already here?
                                 if (!here && zb_moe && !warm_no_cold) {
-                                    const char* gu = nullptr;
-                                    const char* dn = nullptr;
-                                    pool = cold_pair(w, l, exp_id, true, &gu, &dn, &cut);
-                                    if (pool) {
-                                        gate_ptr = (const uint8_t*) gu;
+                                    // D-1: a row this worker is still holding for this very layer and expert answers
+                                    // without asking again, and a row it is not holding is asked for exactly the way
+                                    // it was. `built` rides along and keeps the one-row-one-count rule below honest:
+                                    // a reuse never reports a second file read.
+                                    if (hold.ask(w, l, exp_id)) {
+                                        pool = hold.pool;
+                                        gate_ptr = (const uint8_t*) hold.gu;
                                         up_ptr = gate_ptr + half_gu;
+                                        cut = hold.built;
                                     }
                                 }
                                 if (here || pool) {
@@ -785,7 +866,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                                     float* ffs[1] = {ppool->shared_ff[idx]};
                                     strata::ds4::gguf::gg_cpu_gate_up(fmt, gate_ptr, up_ptr, acts, 1, ffs, r0, r1, 0.0f);
                                     if (pool) {
-                                        pool->release(exp_id);  // read: the page-locked room is the pool's again
+                                        // FNX_L3_FAST_PIN off: read, and the page-locked room is the pool's again.
+                                        // On, the row stays pinned for the rest of the round -- phase 2 multiplies by
+                                        // the down slice of exactly these bytes.
+                                        if (!l3_hold) hold.give_back();
                                         // One row, one count. A task is a column slice, and one row answers every slice
                                         // of its expert, so counting tasks reported ~20 reads where one had happened
                                         // (ff_slice / FNX_TP_GU_STEP) and the line became a wall of them.
@@ -849,10 +933,13 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                                 const bool host_pair = down_ptr != nullptr && w.cpu_host_gu[g_idx] != nullptr;
                                 fnx::l3::Pool* pool = nullptr;
                                 if (!host_pair && zb_moe && !warm_no_cold) {
-                                    const char* gu = nullptr;
-                                    const char* dn = nullptr;
-                                    pool = cold_pair(w, l, exp_id, true, &gu, &dn);
-                                    if (pool) down_ptr = (const uint8_t*) dn;
+                                    // D-1, the other half of the pair rule: the row phase 1 pinned for this expert
+                                    // answers this chunk with no ask at all, and with none of the second file cut a
+                                    // bound smaller than one round's fan-out used to force between the two phases.
+                                    if (hold.ask(w, l, exp_id)) {
+                                        pool = hold.pool;
+                                        down_ptr = (const uint8_t*) hold.dn;
+                                    }
                                 }
                                 if (host_pair || pool) {
                                     const void* hqs[1] = {ppool->shared_hq[idx]};
@@ -866,7 +953,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                                         float* outs[1] = {hbox->y_out + (size_t) idx * N};
                                         strata::ds4::gguf::gg_cpu_down(fmt, down_ptr, hqs, 1, outs, c0, c1);
                                     }
-                                    if (pool) pool->release(exp_id);  // the row may be reused the moment this chunk is read
+                                    // FNX_L3_FAST_PIN off: the row may be reused the moment this chunk is read. On,
+                                    // the round's last give_back() below is what releases it.
+                                    if (pool && !l3_hold) hold.give_back();
                                 } else {
                                     // nothing for this expert at all: answer with zeros, in whichever shape the card is reading
                                     if (f16)
@@ -876,6 +965,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                                 }
                             }
                         }
+                        // Step 8z D-1: this round's row goes back BEFORE the round is announced as done, so a
+                        // manager looking at the pool between rounds sees exactly the unheld pool it saw before this
+                        // change -- and the next round's ask, if it wants the same row, pays one cut for it.
+                        hold.give_back();
                         ppool->p2_done.fetch_add(1, std::memory_order_release);
                     }
                 }).detach();
@@ -1440,7 +1533,16 @@ void Engine::arena_refill(int c, int from, int to) {
         ck(cudaMemcpy(at, src_gu, L.gu_e_stride, cudaMemcpyDefault), "arena: refill");
         ck(cudaMemcpy(at + ec.dn_off[p], src_dn, L.down_e_stride, cudaMemcpyDefault), "arena: refill");
         if (pool) {
-            pool->release(i % NEXP);   // copied: the room is the pool's again
+            // Copied into a seat on the card: the room is the pool's again, and NOW is the moment to say so.
+            // release()'s default is keep=true, which hands the row straight back and leaves it READY in the bound
+            // -- a host duplicate of bytes that live in VRAM from here on, and the reason a 2026-12-31 grow boot
+            // reached 27,900 built / 16,088 ready on a 16,383 MiB bound whose rows the tier then could not use:
+            // the arena and the hydrate seats had already spent it on themselves, so the prompt's and the tier's
+            // asks found 3,422 of their ~37,000 rows (logs/tmp/s8z_b1c_systest.log:71/:79/:82). keep=false offers
+            // the row as an eviction candidate the instant the copies are done: below the bound it changes nothing
+            // (l3_pool.hpp:295 returns without a lock), and at the bound it is the coldest possible offer, because
+            // a seated row is one the decode will not ask for until something replaces the seat.
+            pool->release(i % NEXP, /*keep=*/false);
             ++from_l3;
         }
         epg[(size_t) i] = at;
@@ -1695,7 +1797,11 @@ int Engine::zero_hydrate(int max_rows) {
         ExpertCache& ec = x.w->ec;
         ck(cudaSetDevice(x.b->dev), "set");
         ck(cudaDeviceSynchronize(), "zero boot: hydrate bytes");
-        for (const std::pair<int, fnx::l3::Pool*>& h : x.held) h.second->release(h.first);
+        // The same reason as the arena refill above: these rows were copied into L1/L2 seats and the sync says the
+        // copies are on the card, so a host copy of one is bound spent on a row nobody can ask for. The two asks
+        // that ABORT a seat (the stride test, and the pair waiting on its other card) keep the default: those rows
+        // never landed anywhere, and the next refill will want them.
+        for (const std::pair<int, fnx::l3::Pool*>& h : x.held) h.second->release(h.first, /*keep=*/false);
         x.held.clear();
         ck(cudaMemcpy(ec.ep_gu, x.gu.data(), x.gu.size() * sizeof(char*), cudaMemcpyHostToDevice), "zero boot: tables");
         ck(cudaMemcpy(ec.ep_dn, x.dn.data(), x.dn.size() * sizeof(char*), cudaMemcpyHostToDevice), "zero boot: tables");

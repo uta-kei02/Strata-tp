@@ -533,7 +533,11 @@ class AdoptionOnTheRealDrive(unittest.TestCase):
 
         row = self._row(ledger)
         self.assertEqual(row["bank"], "${L8B2_OUT}/adopted/gen_0001/%s" % RealAdoptCycle.LEAF)
-        self.assertEqual(row["base"], "${ZB128_L8_OUT}/adopted/gen_0001/%s" % RealAdoptCycle.BASE_LEAF)
+        # the DELTA moved into the generation; the identity base keeps naming the leaf its digest was folded from
+        # (delta_decode.hpp:185-195), which is the row the next rollback has to find again
+        self.assertEqual(row["base"], "${ZB128_L8_OUT}/%s" % RealAdoptCycle.BASE_LEAF,
+                         "a rebased base= re-folds a digest the bytes never moved: every adopted row comes back "
+                         "refused, which is what the grow run of 2026-12-31 lost gen_0001/gen_0002 to")
         for key in ("bank", "base"):
             copied = oi.resolve_ledger_ref(row[key], loop.live_dir)
             self.assertTrue(copied and os.path.exists(copied),
@@ -551,6 +555,43 @@ class AdoptionOnTheRealDrive(unittest.TestCase):
         # and the way back the next cycle is handed is that same generation, not the mother
         asked = loop.cycle_argv(ll.next_generation(loop.adopt_root))
         self.assertEqual(asked[asked.index("--rollback-ledger") + 1], ledger)
+
+    def test_pruning_older_generations_and_the_next_sweep_keep_the_way_back_readable(self):
+        """`--keep-generations` and a sweep must not be able to make the ACTIVE difference unreadable.
+
+        Two cleaners run on the same drive the adopted rows live on: `prune_generations` throws the oldest adopted
+        leaves away behind `--keep-generations`, and every cycle's `sweep` globs `<live>/*.bank128` and
+        `<live>/base/*.bank128`. The delta is safe inside its own `adopted/gen_NNNN/`, but the identity leaf a
+        delta folds its digest against sits in `<live>/base/` -- and it is exactly what a `rollback-delta`, or a
+        plain engine restart reading `fold_source_boot.txt`'s successor, has to open again. The active generation
+        is never pruned (l8b2_idle_loop.py:377-398) and `adopted_protected` keeps its base leaf off the sweep
+        (l8b2_online_idle.py), which is what this pins end to end."""
+        root = _tmp("adopt-prune")
+        loop = make_loop(root, cycle=RealAdoptCycle(["promote", "promote", "promote"]), keep_generations=1)
+        run_cycles(loop, 3)
+        self.assertEqual(loop.state["active_generation"], 3, loop.state)
+        ledger = loop.state["active_ledger"]
+        base_leaf = os.path.join(loop.live_dir, "base", RealAdoptCycle.BASE_LEAF)
+        self.assertTrue(os.path.exists(base_leaf), "the cycle's own sweep took the identity leaf the row folds on")
+
+        kept = ll.prune_generations(loop.adopt_root, loop.state["active_generation"], 1)
+        self.assertNotIn("gen_0003", kept["removed"], "pruning deleted the generation the engine is standing on")
+        self.assertTrue(os.path.exists(ledger), "the active ledger is the way back; it cannot be pruned away")
+
+        swept = oi.sweep(loop.live_dir, os.path.join(loop.live_dir, "tap"))
+        self.assertNotIn(RealAdoptCycle.BASE_LEAF, swept["removed"],
+                         "the sweep took the identity leaf of an adopted generation: %s" % swept["removed"])
+        row = self._row(ledger)
+        for key in ("bank", "base"):
+            path = oi.resolve_ledger_ref(row[key], loop.live_dir)
+            self.assertTrue(path and os.path.exists(path),
+                            "%s=%s is the row a rollback reloads, and after a prune plus a sweep it is gone"
+                            % (key, row[key]))
+            self.assertTrue(os.path.exists(path + ".idx"), "%s lost its index" % key)
+        # the mother door stays open too: the boot's own empty ledger names no row, so it can never dangle
+        boot = os.path.join(loop.live_dir, "fold_source_boot.txt")
+        self.assertEqual([one for one in oi.ledger_rows(boot) if one.get("base")], [],
+                         "a boot ledger that named a base would be a rollback target that cannot be answered")
 
     @staticmethod
     def _promoted(loop):

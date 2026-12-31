@@ -592,7 +592,8 @@ inline bool zb_bank_cool() {
 // Read once for the life of the process, like the other zero-boot switches: 0 hands the prompt pass back the cold
 // pool road it has always had -- ensure(), the copy across, release(keep=false) -- with nothing else about the run
 // changed, and an unparseable value keeps ON the way every other FNX_* knob does. Off with FNX_ZERO_BOOT unset,
-// because the only caller is inside its own zb_boot branch.
+// because both callers sit inside their own zb_boot branch: the prompt pass (src/prefill.cu), and since Step 8z
+// B-1c the tier's streamed fill (src/l2_pf.cu), which uses the same door to ask its slot rows of the pool first.
 inline bool zb_pf_direct() {
     static const bool v = []() {
         try {

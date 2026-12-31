@@ -3731,6 +3731,11 @@ void note_route_counts(Model& m, const unsigned* counts, size_t n)
                 agg.built += s.built;
                 agg.dropped += s.dropped;
                 agg.refused += s.refused;
+                agg.refused_building += s.refused_building;
+                agg.refused_room += s.refused_room;
+                agg.refused_source += s.refused_source;
+                agg.peek_hits += s.peek_hits;
+                agg.peek_miss += s.peek_miss;
                 agg.ready_rows += s.ready_rows;
                 agg.building_rows += s.building_rows;
                 agg.pinned_rows += s.pinned_rows;
@@ -3738,14 +3743,35 @@ void note_route_counts(Model& m, const unsigned* counts, size_t n)
                 agg.cap_bytes += s.cap_bytes;
             }
         }
-        if (pools)
+        if (pools) {
+            // Step 8z B-1b / D-1 / B-1c's own additions to that line. The `%llu of %llu` is every look that asked
+            // these pools before walking the file: the prompt pass's cold rows (B-1b), and since B-1c the tier
+            // stream's slot rows too (src/l2_pf.cu) -- which is why the same bench that printed
+            // "prompt found 0 of 0 rows already here" beside "l2pf: slot rows prewarmed from the file 18.57 GiB"
+            // now says what was really found. What makes M honest is two different habits, one per road: the prompt
+            // pass peeks EVERY row of its cut, hit or miss (src/prefill.cu:2017 and :2214), so both halves of the
+            // tally arrive by themselves; the tier's fill throws the misses away in front of peek() to save the walk,
+            // and reports them with l3_pool.hpp::note_mask_misses() so they still stand up in M. They did not used
+            // to: a filtered miss was invisible, and the line printed "found 49626 of 49626" -- a perfect rate for a
+            // fill that answered 3.45 GiB of the ~37 GiB it wanted out of RAM (logs/tmp/s8z_b1c_systest.log:103).
+            // So: hits rising while the prewarm bytes fall is the win, and hits staying at zero while `built` climbs
+            // says the pool is holding rows nobody asked for -- a seated duplicate, not a working set. `refused` alone
+            // could not tell an operator anything useful (5,737,245 of them in one run, no reason attached): the
+            // three-way split says whether the bound is too small (room), whether the file cannot answer (source) or
+            // whether threads are simply beating each other to the same row (building).
             std::fprintf(stderr,
                          "fnx: l3: pool: %zu pools hold %llu of %llu MiB page-locked, %d ready / %d building / %d "
-                         "pinned rows; %llu built, %llu dropped, %llu refused since boot; the prompt pass cuts %s\n",
+                         "pinned rows; %llu built, %llu dropped, %llu refused since boot"
+                         " (room %llu, source %llu, building %llu), the prompt pass and the tier's fills found"
+                         " %llu of %llu rows already here"
+                         " (fast pin %s); the prompt pass cuts %s\n",
                          pools, (unsigned long long) (agg.mapped_bytes >> 20), (unsigned long long) (agg.cap_bytes >> 20),
                          agg.ready_rows, agg.building_rows, agg.pinned_rows, agg.built, agg.dropped, agg.refused,
+                         agg.refused_room, agg.refused_source, agg.refused_building, agg.peek_hits,
+                         agg.peek_hits + agg.peek_miss, fnx::l3::fast_pin() ? "on" : "off",
                          fnx::seat::zb_pf_direct() ? "straight into its stage (FNX_ZB_PF_DIRECT)"
                                                    : "up through the pool (FNX_ZB_PF_DIRECT=0)");
+        }
     }
 }
 

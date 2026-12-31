@@ -43,28 +43,65 @@ DEPLOY = os.path.join(SCRIPTS, "deploy_prod_8010_grow.sh")
 CTL = os.path.join(SCRIPTS, "prod_8010_ctl.sh")
 
 STAGE_BIN = os.path.join(WORK, "logs", "tmp", "gatec_step1", "stage_strata", "engine", "strata-split-2-sm75")
-STAGE_MD5 = "0e9e843f7594df7e558a803bb0625941"                   # logs/tmp/s8z_b1b4_gateB.txt（Step 8z B-1 / B-4 の host 側だけ。SASS 0 行差分）
+STAGE_MD5 = "6d6f1ee1bf8e3f1d75761008e8bd7256"                   # logs/tmp/s8z_b1cfix_gateB.txt（Step 8z B-1c fix の host 側だけ。SASS 0 行差分）
 GROW_DEFAULT_KNOBS = {"FNX_ZERO_BOOT_HYDRATE_ROWS": "1024",
-                      "FNX_L3_CAP_MIB": "4096",
-                      "FNX_L2_DYN_FILE_N": "64"}
-# The 4,096 went BACK from 8,192 with Step 8z B-1. 8,192 was the bound of a cold pool the PROMPT pass was
-# inflating, and B-1 (src/prefill.cu's FNX_ZB_PF_DIRECT) leaves that pool to the decode alone: naming it
-# 12,288 on 2026-12-30 grew `shared` 9.1 -> 17 -> 25 GiB (2 cards x the bound + the resident pinned stages,
-# model.cpp:2291-2293) and pushed the model's own page cache out of the same 61 GiB, which is what made a
-# long prompt read the SSD again (logs/tmp/s8z_prefill_and_tier_fill_audit.md sec.2). One byte, one copy:
-# the pinned bound is the decode's hot rows, and the model stays in page cache the OS can hand back.
+                      "FNX_L3_CAP_MIB": "8192",
+                      "FNX_L2_DYN_FILE_N": "256",
+                      # The re-lay's TOTAL frame, not the file-sourced part of it. Raising FNX_L2_DYN_FILE_N to 256
+                      # changed nothing on the 8010 for a full bench: every swap line still read
+                      # "l2: dyn: swap: 64 pairs" (logs/tmp/s8z_b1bd1_bench.log:72 / :80 / :87 / :94 / :156 / :164),
+                      # because dyn_swap_n() (engine/src/split/src/l2_offload.hpp:75-79, FNX_L2_DYN_N default 64)
+                      # caps the pairs a boundary may move and the file rows live INSIDE that cap. The two numbers
+                      # are one decision, so they are defaulted together: 256 pairs costs 4x the measured 7.4-8.5 ms
+                      # of a 64-pair swap (45.0 / 94.7 ms were the first cold looks), so ~31-34 ms at a quiet
+                      # boundary -- still one round's worth on this model.
+                      "FNX_L2_DYN_N": "256",
+                      # s8z_b1bd1's pass2 vs pass4, same machine same prompts: long-A (17,445 tok, 0 reused)
+                      # 38.18 -> 29.59 s and long-B (22,386 tok) 30.20 -> 25.82 s, Prefill 22.88 s = 1.05 s per
+                      # 1,024 new tok. Bundling a layer's cold-row stage reads into four passes is -16 to -25% of
+                      # the wall clock, and it fit: 736 / 754 MiB free on the 2080 Tis and 1,565 MiB on the 5070,
+                      # no OOM anywhere in the case. The engine throws outside 1..8 (prefill.cu:1147), which in
+                      # production is the auto-fallback to classic for nothing -- so the bound is checked here.
+                      "FNX_PF_PASS": "4"}
+# The pool bound went 8,192 -> 4,096 when Step 8z B-1 (src/prefill.cu's FNX_ZB_PF_DIRECT) took the cold rows of
+# the PROMPT road off the pinned pool, and back to 8,192 when the 230-turn run on top of B-1 measured what the
+# DECODE alone needs (logs/tmp/s8z_post_b1b4_gap_audit.md). 4,096 MiB / 48 layers is one 85.33 MiB slice =
+# 83 rows a layer a card (l3_pool.hpp:236's self.cap_rows), while a decode round actually asks for about 92
+# (180.9 cold rows / 48 layers / 2 cards): the pool is full, so l3_pool.hpp:343-353 evicts one row for every
+# row it builds -- built 1,389,651 / dropped 1,389,651 inside the window, ready pinned at 8,006 -- and those
+# 26.21 rows x 0.204 ms a round are 5.35 ms of the 7.33 ms a round that grow lost to classic at 100K+.
+# 8,192 is 166 rows a layer, ~1.8x the demand, for `shared` 9.8 -> ~17 GiB against 34 GiB available. 12,288
+# was tried first: `shared` 25 GiB pushed `available` down to 20 GiB and the model's page cache out with it
+# (logs/tmp/s8z_prefill_and_tier_fill_audit.md sec.2), which is why the bound stops at 8,192.
+# 256 for the re-lay is the same arithmetic one tier up: 64 rows a look against ~9,258 promotable rows a card
+# never catches a domain (cover% p50 stayed at 16.8% over 31,318 decode rounds), and a 64-pair swap costs
+# 7.7 ms p50 (grow log 4697-4699), so 4x of it is ~31 ms at a quiet boundary -- one round.
 # Step 8z B-1 / B-4's own switches: grow stands up with NONE of them, because the engine's default already IS
 # the B-1 / B-4 ON value (src/zero_boot.hpp's zb_pf_direct, l2_offload.hpp's l2_init_hot / dyn_warmup). A grow
 # boot with nobody naming anything must carry no line for them, naming one 0 is the retreat, and naming one
 # empty is the same boot as not naming it. The measurement knobs stay out of the default plan for the same
 # reason -- an unset FNX_PF_ROWS leaves the engine's own 1,024 rows / 2 chunks (engine.cu:321-322) alone.
+# Step 8z B-1b / D-1 add one more switch of the same shape. FNX_L3_FAST_PIN (engine/src/split/src/l3_pool.hpp's
+# fnx::l3::fast_pin) is ON by default, and grow boots with it ON without ever naming it; naming 0 is the retreat,
+# and it takes away exactly two things: the lock-free early return a `release(keep=false)` makes while the bound is
+# not mapped full (off a mapped_at_ mirror that can only lag LOW, so the worst it can do is defer a drop that
+# evicted nobody), and the shared-line read-modify-write every pin of an already-held row used to make on the pool's
+# LRU clock. What stays put either way is the pin count, the drop at a full bound (t12 of the pool's desk test walks
+# both roads and compares them line for line), and the victim order a first touch still writes.
 GROW_RETREAT_KNOBS = {"ZB_PF_DIRECT": ("FNX_ZB_PF_DIRECT", "0"),
+                      "L3_FAST_PIN": ("FNX_L3_FAST_PIN", "0"),
                       "L2_INIT_HOT": ("FNX_L2_INIT_HOT", "0"),
                       "L2_DYN_WARMUP": ("FNX_L2_DYN_WARMUP", "0")}
 GROW_MEASURE_KNOBS = {"PF_ROWS": ("FNX_PF_ROWS", "4096"),
                       "L3_CHUNK_MIB": ("FNX_L3_CHUNK_MIB", "16"),
                       "LOAD_TRACE": ("FNX_LOAD_TRACE", "1"),
-                      "PF_TIMING": ("FNX_PF_TIMING", "1")}
+                      "PF_TIMING": ("FNX_PF_TIMING", "1"),
+                      # the one the speed gap audit asked for that is still nobody's default. L2_GIB is the 5070
+                      # arena's GiB bound and takes decimals (env_num, l2_offload.cu:2275/:2438) -- a value it
+                      # cannot read throws and closes the whole tier (same file :2450-2452), so nothing but a
+                      # number gets through. PF_PASS moved up into GROW_DEFAULT_KNOBS: pass4 is measured, so grow
+                      # stands up with it now and an unset name is no longer "the engine's own answer".
+                      "L2_GIB": ("FNX_L2_GIB", "9.0")}
 SHIP_MD5 = "443db65350dbde071a851c9350f419be"                    # out/Strata/engine/strata-split-2-sm75
 VOCAB = os.path.join(REPO, "engine", "draft_vocab_en.bin")
 
@@ -99,8 +136,8 @@ def desk_env(root, extra=None):
     # The bench knobs are exactly what these tests argue about, so whoever ran the test must not be able to
     # hand one in from their own shell -- an unset ZB_HYDRATE_ROWS is a different plan from an empty one now.
     for key in ("ZB_SWAP_FLOOR_MIB", "ZB_HYDRATE_ROWS", "L3_CAP_MIB", "L2_DYN_FILE", "L2_DYN_FILE_N",
-                "ZB_PF_DIRECT", "L2_INIT_HOT", "L2_DYN_WARMUP", "PF_ROWS", "L3_CHUNK_MIB",
-                "LOAD_TRACE", "PF_TIMING"):
+                "L2_DYN_N", "ZB_PF_DIRECT", "L3_FAST_PIN", "L2_INIT_HOT", "L2_DYN_WARMUP", "PF_ROWS",
+                "L3_CHUNK_MIB", "LOAD_TRACE", "PF_TIMING", "PF_PASS", "L2_GIB"):
         env.pop(key, None)
     for key, value in (extra or {}).items():
         env[key] = str(value)
@@ -396,8 +433,10 @@ class ControllerPlanTestCase(unittest.TestCase):
                      "FNX_PF_DELTA_FOLD_MIB", "FNX_PF_DELTA_FOLD_SRC", "FNX_TAP_SPEC", "FNX_TAP_OUT",
                      "FNX_L4_CATALOG", "L8B2_OUT", "ZB128_L8_OUT", "ZB128_HDD", "FNX_PF_TIMING",
                      "FNX_ZERO_BOOT_HYDRATE_ROWS", "FNX_L3_CAP_MIB", "FNX_L2_DYN_FILE", "FNX_L2_DYN_FILE_N",
-                     "FNX_ZB_PF_DIRECT", "FNX_L2_INIT_HOT", "FNX_L2_DYN_WARMUP", "FNX_L2_DYN_WARMUP_LOOKS",
-                     "FNX_PF_ROWS", "FNX_L3_CHUNK_MIB", "FNX_LOAD_TRACE"):
+                     "FNX_L2_DYN_N",
+                     "FNX_ZB_PF_DIRECT", "FNX_L3_FAST_PIN", "FNX_L2_INIT_HOT", "FNX_L2_DYN_WARMUP",
+                     "FNX_L2_DYN_WARMUP_LOOKS",
+                     "FNX_PF_ROWS", "FNX_L3_CHUNK_MIB", "FNX_LOAD_TRACE", "FNX_PF_PASS", "FNX_L2_GIB"):
             self.assertIn("-u %s" % knob, plan, "%s is not stripped for classic:\n%s" % (knob, plan))
             self.assertNotIn("%s=" % knob, plan, "%s is still being set for classic:\n%s" % (knob, plan))
         self.assertIn("STRATA_TP_HOME=%s" % os.path.join(self.root, "Strata"), plan)
@@ -519,16 +558,19 @@ class ControllerPlanTestCase(unittest.TestCase):
         """Step 2's measurement knobs are named for grow, named away from classic, and refused when junk.
 
         out/run_strata_tp.sh:826 copies whatever FNX_* the child's environment carries into the run.json
-        "env", so a knob that reaches this environment is recorded as well. Three of them now carry a
-        GROW default of their own (s8b25's measurement: 1024 hydrate rows / 8192 MiB cold pool / 64 file
-        rows a re-lay -- test_grow_carries_the_measured_defaults_below), so what has to stay at the
+        "env", so a knob that reaches this environment is recorded as well. Five of them now carry a GROW
+        default of their own (1024 hydrate rows / 8192 MiB cold pool / 256 file rows / 256 pairs a re-lay /
+        4 prefill passes -- test_grow_carries_the_measured_defaults_below), so what has to stay at the
         engine's own default is the one nobody defaulted (FNX_L2_DYN_FILE) and every one of them the
         moment the operator names it empty instead.
         """
         named = {"ZB_HYDRATE_ROWS": ("FNX_ZERO_BOOT_HYDRATE_ROWS", "512"),
                  "L3_CAP_MIB": ("FNX_L3_CAP_MIB", "8192"),
                  "L2_DYN_FILE": ("FNX_L2_DYN_FILE", "0"),
-                 "L2_DYN_FILE_N": ("FNX_L2_DYN_FILE_N", "8")}
+                 "L2_DYN_FILE_N": ("FNX_L2_DYN_FILE_N", "8"),
+                 # the re-lay's total frame named below its new grow default: the operator's number has to win
+                 # over the defaulted one, which is how an operator sizes a swap down in the middle of an incident
+                 "L2_DYN_N": ("FNX_L2_DYN_N", "128")}
         named_env = {op: one[1] for op, one in named.items()}
 
         set_all = self.ctl("start", "zeroboot-grow", "--dry-run", extra=dict(named_env))
@@ -580,17 +622,75 @@ class ControllerPlanTestCase(unittest.TestCase):
                          % (two.stdout + two.stderr))
         self.assertIn("L2_DYN_FILE", two.stderr + two.stdout)
 
+    def test_pf_pass_and_l2_gib_are_bounded_where_the_engine_would_throw(self):
+        """A knob the engine throws on has to be refused here, not watched as a route that failed to boot.
+
+        These two are the speed-gap pair from logs/tmp/s8z_post_b1b4_gap_audit.md, and neither one is safe to
+        hand the engine: FNX_PF_PASS outside 1..8 aborts the prefill setup (prefill.cu:1146-1147 throws, which
+        in production means the auto-fallback to classic for nothing), and an FNX_L2_GIB the C++ cannot parse
+        throws inside the L2 setup and closes the whole 5070 tier with one line (l2_offload.cu:2436-2452). So
+        PF_PASS is an integer 1..8 and L2_GIB is a positive decimal -- 8 and 9.5 are the same kind of answer to
+        `env_num`, and the free 1,703 MiB on the card is exactly the room between them. Empty still means the
+        launcher's own number (run_strata_tp.sh:319 passes 2, :130 passes 8.0) while an UNSET PF_PASS is grow's
+        own measured 4 (s8z_b1bd1: long-A 38.18 -> 29.59 s, long-B 30.20 -> 25.82 s), and classic strips both.
+        """
+        for val in ("1", "4", "8"):
+            got = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"PF_PASS": val})
+            self.assertEqual(got.returncode, 0, "PF_PASS=%s is inside what the engine takes\n%s"
+                             % (val, got.stdout + got.stderr))
+            plan = [one for one in got.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+            self.assertIn("FNX_PF_PASS=%s" % val, plan, "PF_PASS=%s never reached grow\n%s" % (val, plan))
+        for val in ("0", "9", "8.5", "lots", "-1"):
+            bad = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"PF_PASS": val})
+            self.assertEqual(bad.returncode, 66,
+                             "PF_PASS=%r throws at prefill.cu:1147 -- the plan must stop it first\n%s"
+                             % (val, bad.stdout + bad.stderr))
+            self.assertIn("PF_PASS", bad.stderr + bad.stdout)
+
+        for val in ("8", "9.0", "9.5", "10"):
+            got = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L2_GIB": val})
+            self.assertEqual(got.returncode, 0, "L2_GIB=%s is a number the engine reads\n%s"
+                             % (val, got.stdout + got.stderr))
+            plan = [one for one in got.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+            self.assertIn("FNX_L2_GIB=%s" % val, plan, "L2_GIB=%s never reached grow\n%s" % (val, plan))
+        for val in ("lots", "9..5", ".5", "-2", "9 MiB"):
+            bad = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L2_GIB": val})
+            self.assertEqual(bad.returncode, 66,
+                             "L2_GIB=%r would throw and take the 5070 tier with it (l2_offload.cu:2436-2452)\n%s"
+                             % (val, bad.stdout + bad.stderr))
+            self.assertIn("L2_GIB", bad.stderr + bad.stdout)
+
+        for val in ("", None):
+            extra = {} if val is None else {"L2_GIB": "", "PF_PASS": ""}
+            got = self.ctl("start", "zeroboot-grow", "--dry-run", extra=extra)
+            self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+            plan = [one for one in got.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+            if val is None:
+                self.assertIn("FNX_PF_PASS=4", plan,
+                              "nobody named PF_PASS, and grow's measured default is the answer\n%s" % plan)
+            else:
+                self.assertNotIn("FNX_PF_PASS=", plan,
+                                 "an emptied PF_PASS must reach the launcher's own 2, not grow's 4\n%s" % plan)
+            self.assertNotIn("FNX_L2_GIB=", plan, "an emptied L2_GIB must reach the launcher's own 8.0")
+
     def test_grow_carries_the_measured_defaults_without_being_named(self):
         """s8b25 measured the speed of these three numbers, so grow now stands up with them by itself.
 
         The run that took a round to 27.66 ms (from 7-10 tok/s before Step 2A) set
         FNX_ZERO_BOOT_HYDRATE_ROWS=1024 / FNX_L3_CAP_MIB=8192 / FNX_L2_DYN_FILE_N=64 by hand, and grow has
-        carried the first and the third of those as its own defaults since. Step 8z B-1 took the cold pool out
-        of the PROMPT road (src/prefill.cu's FNX_ZB_PF_DIRECT cuts a cold row straight into the stage), so the
-        pool's bound is back at the engine's 4,096 MiB a card -- see GROW_DEFAULT_KNOBS above for the `shared`
-        25 GiB measurement that made 8,192 the wrong answer. The operator keeps the last word -- same name to
-        another number, same name empty for the engine's own -- and classic has to lose all three again,
-        because those are zero-boot answers it never learned.
+        carried the hydrate rows ever since. Step 8z B-1 (src/prefill.cu's FNX_ZB_PF_DIRECT) cut the PROMPT
+        road's cold rows straight into the stage, which took the pool off the prompt and put the question on
+        the decode alone -- and the 230-turn run on top of B-1 answered it: 4,096 MiB a card is 83 rows a
+        layer against a demand of ~92, so the pool evicts one row per row built and hands back 5.35 ms of the
+        7.33 ms a round grow is still losing to classic. The bound is therefore 8,192 again (166 rows,
+        `shared` ~17 GiB of 34 GiB available), and the re-lay frame goes 64 -> 256 rows because cover% sat at
+        16.8% p50 across 31,318 decode rounds at the smaller frame. Two more joined it after s8z_b1bd1 ran: the
+        re-lay's TOTAL frame went 64 -> 256 pairs because a 256-row FILE_N alone kept printing "swap: 64 pairs"
+        (the pairs cap sits outside the file cap, l2_offload.hpp:75-79), and FNX_PF_PASS went 2 -> 4 because the
+        same bench measured long-A 38.18 -> 29.59 s and long-B 30.20 -> 25.82 s with the VRAM to spare. See
+        GROW_DEFAULT_KNOBS above for the whole ledger. The operator keeps the last word -- same name to another
+        number, same name empty for the engine's or the launcher's own -- and classic has to lose every one of
+        them, because these are zero-boot answers it never learned.
         """
         plain = self.ctl("start", "zeroboot-grow", "--dry-run")
         self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
@@ -609,10 +709,13 @@ class ControllerPlanTestCase(unittest.TestCase):
         self.assertNotIn("FNX_ZERO_BOOT_HYDRATE_ROWS=1024", over_plan)
         self.assertNotIn("FNX_L3_CAP_MIB=", over_plan,
                          "an emptied knob must reach the engine as nothing, not as grow's default\n%s" % over_plan)
-        self.assertIn("FNX_L2_DYN_FILE_N=64", over_plan, "the third default has to stand while the others move")
+        for still, why in (("FNX_L2_DYN_FILE_N=256", "the file rows of a re-lay"),
+                           ("FNX_L2_DYN_N=256", "the pairs a re-lay may move"),
+                           ("FNX_PF_PASS=4", "the prefill's stage passes")):
+            self.assertIn(still, over_plan, "%s has to stand while the other two move\n%s" % (why, over_plan))
 
         # junk is still junk now that a default exists behind it
-        for op in ("ZB_HYDRATE_ROWS", "L3_CAP_MIB", "L2_DYN_FILE_N"):
+        for op in ("ZB_HYDRATE_ROWS", "L3_CAP_MIB", "L2_DYN_FILE_N", "L2_DYN_N", "PF_PASS"):
             for garbage in ("lots", "1024MiB", "-- 1024"):
                 bad = self.ctl("start", "zeroboot-grow", "--dry-run", extra={op: garbage})
                 self.assertEqual(bad.returncode, 66,
@@ -627,6 +730,56 @@ class ControllerPlanTestCase(unittest.TestCase):
         for eng in sorted(GROW_DEFAULT_KNOBS):
             self.assertIn("-u %s" % eng, classic_plan, "classic inherits %s\n%s" % (eng, classic_plan))
             self.assertNotIn("%s=" % eng, classic_plan, "classic is still being told %s\n%s" % (eng, classic_plan))
+
+    def test_the_relay_frame_is_said_to_the_launcher_and_not_only_to_the_environment(self):
+        """FNX_L2_DYN_N has to be named on the command line, or the production conf answers 64.
+
+        out/run_strata_tp.sh decides L2_DYN_N in three steps: the environment (:167), then the conf (:388, and
+        the production conf reads `L2_DYN_N = 64` at :99), then the command line (:472). So the grow default
+        FNX_L2_DYN_N=256 went back down to 64 on the 8010 the moment it was launched from the production tree --
+        the same "the plan said 256, the machine did 64 pairs" that l2_offload.hpp:75-79 caused from the other
+        side. The controller does not touch the conf (it is the operator's file); it wins with --l2-dyn-n.
+        A number named below the default has to win, a name emptied has to send neither the flag nor the
+        variable so the conf's answer stands, and a signed value has to be environment-only because
+        run_strata_tp.sh:428's need_int refuses a sign -- with the plan saying which one happened. Classic gets
+        neither, exactly like every other zero-boot answer.
+        """
+        def plan_of(out, needle):
+            return [one for one in out.splitlines() if needle in one and "setsid" in one][0]
+
+        plain = self.ctl("start", "zeroboot-grow", "--dry-run")
+        self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+        self.assertIn("--l2-dyn-n 256", plan_of(plain.stdout, "run_strata_tp.sh"),
+                      "grow's frame never reached the launcher's own argument")
+
+        over = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L2_DYN_N": "128"})
+        self.assertEqual(over.returncode, 0, over.stdout + over.stderr)
+        over_plan = plan_of(over.stdout, "run_strata_tp.sh")
+        self.assertIn("--l2-dyn-n 128", over_plan, "the operator's frame lost to grow's default\n%s" % over_plan)
+        self.assertNotIn("--l2-dyn-n 256", over_plan)
+        self.assertIn("FNX_L2_DYN_N=128", over_plan, "the same number has to reach run.json's env too")
+
+        emptied = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L2_DYN_N": ""})
+        self.assertEqual(emptied.returncode, 0, emptied.stdout + emptied.stderr)
+        empty_plan = plan_of(emptied.stdout, "run_strata_tp.sh")
+        self.assertNotIn("--l2-dyn-n", empty_plan,
+                         "an emptied knob must leave the conf and the engine alone\n%s" % empty_plan)
+        self.assertNotIn("FNX_L2_DYN_N=", empty_plan)
+
+        signed = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L2_DYN_N": "-1"})
+        self.assertEqual(signed.returncode, 0, signed.stdout + signed.stderr)
+        signed_plan = plan_of(signed.stdout, "run_strata_tp.sh")
+        self.assertNotIn("--l2-dyn-n", signed_plan,
+                         "run_strata_tp.sh:428 would refuse a sign and take the launch down\n%s" % signed_plan)
+        self.assertIn("FNX_L2_DYN_N=-1", signed_plan, "the environment still carries what the operator named")
+        self.assertIn("run_strata_tp.sh:428", signed.stdout,
+                      "the plan has to say why the flag is missing, not leave it quiet")
+
+        classic = self.ctl("start", "classic", "--dry-run")
+        self.assertEqual(classic.returncode, 0, classic.stdout + classic.stderr)
+        classic_plan = [one for one in classic.stdout.splitlines() if "run_strata_prod_8010.sh" in one][0]
+        self.assertNotIn("--l2-dyn-n", classic_plan, "classic is being told a frame it never learned")
+        self.assertIn("-u FNX_L2_DYN_N", classic_plan)
 
     def test_the_step8z_retreat_and_measure_knobs_are_wired(self):
         """Step 8z B-1 / B-4: the retreat switches and the measuring knobs are named-only for grow.
