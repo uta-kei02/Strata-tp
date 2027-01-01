@@ -414,7 +414,11 @@ def cycle_record(doc, rc, generation, argv):
             "cycle_problems": list(doc.get("problems") or [])[:8], "aborted": str(doc.get("aborted") or ""),
             "interrupted": str(doc.get("interrupted") or ""),
             "took_s": doc.get("took_s"), "seats": list(doc.get("seats") or []), "rank": doc.get("rank"),
-            "decision": str(decision.get("action") or ""), "reason": str(decision.get("reason") or "")[:400],
+            # A cycle that aborted never reached its own decision, so its reason lives in `aborted` / `interrupted`.
+            # Reading ONLY `decision.reason` is how the live grow run wrote `"reason": ""` into state.json for the
+            # TypeError it had printed one line earlier (`grow_state_8010/grow_loop.log:3130-:3131`).
+            "decision": str(decision.get("action") or ""),
+            "reason": str(decision.get("reason") or doc.get("aborted") or doc.get("interrupted") or "")[:400],
             "experience": side(shift.get("experience")), "held_out": side(shift.get("held_out")),
             "fired": {"prefill": fired.get("delta"), "decode": fired.get("dec_delta")},
             "ledger": str(decision.get("promoted_ledger") or ""),
@@ -659,8 +663,12 @@ class IdleLoop:
             else:
                 self.state["streak_errors"] = 0
             record["action"] = "error" if errored else "rollback"
-            record["cooldown"] = self.arm_cooldown(self.state["streak_no_promote"],
-                                                   "rejected: %s" % (row["reason"] or row["raised"] or "no move"))
+            # Whatever the cycle called it -- its own decision, an abort, an exception the cycle could not catch, or
+            # the first problem it printed -- a rejected generation has to SAY why, in the record and in the log
+            # line.  The live grow run's gen_0006 was logged as `rejected (error): ` with nothing after the colon.
+            why = str(row["reason"] or row["raised"] or "; ".join(row["cycle_problems"][:2]) or "no move")
+            record["reason"] = why[:400]
+            record["cooldown"] = self.arm_cooldown(self.state["streak_no_promote"], "rejected: %s" % why[:200])
             # a rejected generation keeps nothing: its adopted directory was never written, and anything the cycle
             # left behind there would look like a generation a later rollback could load
             stale = generation_dir(self.adopt_root, generation)
@@ -673,7 +681,7 @@ class IdleLoop:
                         record["discarded"] = os.path.basename(stale)
                     except OSError:
                         pass
-            log("gen_%04d rejected (%s): %s" % (generation, record["action"], row["reason"][:120]))
+            log("gen_%04d rejected (%s): %s" % (generation, record["action"], why[:200]))
             if errored and (row["aborted"] or not doc):
                 # A cycle that died on the way out cannot hand the engine back either: the live run of 2026-12-30
                 # raised inside its own adoption and left the *temporary* ledger loaded at gen 1 in a server nobody
@@ -690,7 +698,8 @@ class IdleLoop:
         self.state["history"] = (self.state.get("history") or [])[-int(self.args.history_keep):]
         self.state["history"].append({"generation": generation, "at": row.get("at_iso") or stamp(self.now()),
                                       "action": record.get("action"), "decision": row["decision"],
-                                      "reason": row["reason"], "ledger": row["ledger"], "seats": row["seats"],
+                                      "reason": record.get("reason") or row["reason"], "ledger": row["ledger"],
+                                      "seats": row["seats"],
                                       "rank": row["rank"], "experience": row["experience"],
                                       "held_out": row["held_out"], "fired": row["fired"], "rc": row["rc"]})
         pruned = prune_generations(self.adopt_root, self.state["active_generation"], self.args.keep_generations)

@@ -145,6 +145,13 @@ class Cycle:
             raise ValueError("the solver walked into a card that was not there")
         if wanted == "crash":
             return {"rc": 1, "doc": {"ok": False, "problems": ["the cycle aborted"], "aborted": "RuntimeError: x"}}
+        if wanted == "lost":
+            # The grow box of 2027-01-01: one window hand-over answered nothing, the cycle printed its own
+            # `aborted:` line and came back with NO decision at all -- which is how its reason reached state.json as
+            # an empty string (`grow_state_8010/grow_loop.log:3130-:3131`).
+            return {"rc": 1, "doc": {"ok": False, "problems": ["the cycle aborted"],
+                                     "aborted": "HandoverLost: the hinted window for norm-path-hands: POST "
+                                                "/v1/l8/tap answered 0: http://127.0.0.1:8010/v1/l8/tap: timed out"}}
         ledger = ""
         if wanted == "promote":
             os.makedirs(promote_dir, exist_ok=True)
@@ -765,6 +772,38 @@ class CycleHandoff(unittest.TestCase):
         self.assertTrue(made.eval_set)
         self.assertEqual(made.json_out, argv[argv.index("--json-out") + 1])
         self.assertNotIn("", [str(one) for one in argv], "an empty argv entry is a flag nobody can read")
+
+
+class ADyingCycleStillCarriesItsReason(unittest.TestCase):
+    """The grow run's gen_0006 was logged as `gen_0006 rejected (error): ` with nothing after the colon, and its
+    `state.json` entry said `"reason": ""`: `cycle_record` read only `decision.reason`, and a cycle that died before
+    its decision HAS its reason somewhere else (`grow_state_8010/grow_loop.log:3130-:3131`)."""
+
+    def test_the_record_of_an_aborted_cycle_names_the_abort(self):
+        row = ll.cycle_record({"ok": False, "problems": ["the cycle aborted"],
+                               "aborted": "HandoverLost: the hinted window for b: POST /v1/l8/tap answered 0: "
+                                          "http://127.0.0.1:8010/v1/l8/tap: timed out"},
+                              1, 6, ["--seat", SIX])
+        self.assertIn("HandoverLost", row["reason"], "the type the cycle stopped with IS the reason")
+        self.assertIn("/v1/l8/tap", row["reason"], "and the door it stopped at, so nobody has to guess")
+
+    def test_the_loop_writes_that_reason_where_a_person_can_read_it(self):
+        root = _tmp("loop-reason")
+        loop = make_loop(root, cycle=Cycle(["lost"]))
+        stream = _Capture()
+        old = sys.stderr                      # `log()` writes to stderr (l8b2_idle_loop.py:82-84)
+        sys.stderr = stream
+        try:
+            got = loop.run_once()
+        finally:
+            sys.stderr = old
+        self.assertEqual(got["action"], "error", "a cycle that never answered is still a broken pipeline")
+        self.assertIn("timed out", str(got.get("reason") or ""), "the record itself has to say why")
+        self.assertIn("HandoverLost", str((loop.state.get("history") or [{}])[-1].get("reason") or ""),
+                      "the history entry a person reads back days later carries it too")
+        self.assertIn("rejected (error)", stream.text())
+        self.assertIn("timed out", stream.text(),
+                      "the log line is the only place most operators ever look, so it carries the reason")
 
 
 class HandingTheSlotBack(unittest.TestCase):

@@ -112,6 +112,34 @@ def check_abort(abort, where=""):
     return reason
 
 
+class HandoverLost(Exception):
+    """A window hand-over came back without naming the window it closed, and no number may be guessed for it.
+
+    Every solver argument and every pair row this cycle builds is a GLOB made from one number - the generation the
+    engine just closed (`window_glob` below) - so a hand-over that answers nothing is not an empty window: its bytes
+    exist and nobody has their name.  The live grow run of 2027-01-01 is exactly this shape: the same door was
+    answering `0: ...: timed out` all around the cycle (`grow_state_8010/grow_loop.log:3121-3131`), one rotate
+    answered nothing, the cycle printed `window None ... closed with None row(s):` as if that were a normal close,
+    and then died two lines later in `int(None)` - `TypeError: int() argument must be a string, a bytes-like object
+    or a real number, not 'NoneType'` - which reached `state.json` as `"reason": ""`.  This type stops the same way
+    and says the same fact in one readable sentence, with the door's own status in it and no traceback needed.
+    """
+
+
+# One hand-over at the engine's boundary closes a window, flushes two leaves and opens the next one, and on a busy
+# box 45 s (the plain door timeout this cycle used) is not enough to wait for that: the grow run above lost gen_0006
+# to it.  These three numbers are the door's patience - a longer wait, a small FINITE retry, and a backoff that
+# leaves the engine's own queue room between attempts.  They are constants on purpose: an operator tunes them at the
+# desk, and a cycle that retried forever would hold the inference slot past the idle loop's own alarm.
+TAP_TURN_TIMEOUT_S = 180.0
+TAP_TURN_TRIES = 3
+TAP_TURN_BACKOFF_S = 2.0
+
+# Worth a second attempt: nothing answered at all, or a front-end that failed on its own.  A 400 or a 503 that
+# carried a sentence IS the diagnosis (l8b2_pilot.py:165-194), and asking again would only hear it twice.
+TAP_TURN_RETRY_HTTP = (0, 408, 429, 500, 502, 503)
+
+
 def port_of(base_url):
     """The port one base URL names - 8002 by default.  Production's 8010 is never booted or stopped here."""
     text = str(base_url or "").strip().rstrip("/")
@@ -177,6 +205,60 @@ def answer_at(base_url, path, body, timeout=45.0):
     return got
 
 
+def whole_number(value):
+    """The number a door answered, or None when it answered no number at all.
+
+    `int(None)` raises TypeError, and TypeError carries nothing about the door that failed: that is how the live grow
+    run of 2027-01-01 turned one slow hand-over into a crash with an empty reason (`grow_loop.log:3129-3131`).  Read
+    the number here so the caller can name the door instead of the exception type."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        return int(value) if float(value).is_integer() else None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def answer_turn(base_url, path, body, timeout=None, tries=None, backoff=None, abort=None):
+    """`answer_at` with a finite patience for a door that is busy rather than refusing.
+
+    A window hand-over is NOT idempotent: an attempt that was answered too late may have closed the window already,
+    and the attempt that does answer names the one after it.  Retrying is still the right trade - the alternative is
+    a whole cycle stopped by one slow flush - so the cost is written down rather than hidden: `turn_attempts` counts
+    the attempts, `turn_notes` holds one line per failed attempt, and `needed_retries` is set the moment a second
+    attempt was spent.  Every caller that asked rows into a window reads those fields and refuses to trust a glob it
+    cannot account for.  Between attempts the cycle asks its guard, so a caller who wants the inference slot back is
+    obeyed before the third timeout instead of after it."""
+    limit = max(1, int(TAP_TURN_TRIES if tries is None else tries))
+    nap = max(0.0, float(TAP_TURN_BACKOFF_S if backoff is None else backoff))
+    wait_for = float(TAP_TURN_TIMEOUT_S if timeout is None else timeout)
+    notes, got = [], {}
+    for attempt in range(1, limit + 1):
+        got = answer_at(base_url, path, body, timeout=wait_for)
+        got["turn_attempts"] = attempt
+        if got.get("ok") or int(got.get("http") or 0) not in TAP_TURN_RETRY_HTTP or attempt >= limit:
+            break
+        notes.append("attempt %d of %d answered http %s: %s"
+                     % (attempt, limit, got.get("http"), got.get("why") or "nothing said"))
+        check_abort(abort, "POST %s, between attempt %d and %d" % (path, attempt, attempt + 1))
+        if nap > 0.0:
+            time.sleep(nap)
+            nap *= 2.0
+    got["turn_notes"] = notes
+    got["needed_retries"] = bool(notes)
+    if notes and not got.get("ok"):
+        got["problems"] = list(got.get("problems") or []) + [
+            "POST %s never answered after %d attempt(s) - %s" % (path, limit, "; ".join(notes))]
+    return got
+
+
 def window_glob(out_dir, gen):
     """One window's leaves, named the way the writer names them (src/l8_tap_rules.hpp:file_of_window).
 
@@ -184,9 +266,16 @@ def window_glob(out_dir, gen):
     front of the card (`l8tap-dim2560-g1-card0.bin`).  Naming one generation is the difference between reading this
     cycle's rows and reading an hour of somebody else's: `l8b2_distill.py:309-316` gathers a whole directory, so a
     directory is never passed here."""
-    if int(gen) <= 0:
+    number = whole_number(gen)
+    if number is None:
+        # The live grow run of 2027-01-01 died here with `int(None)`. Guessing 0 would have pointed the solver at
+        # the BOOT's own leaves - somebody else's hour of rows - which is worse than stopping.
+        raise HandoverLost("the tap leaves cannot be named: the hand-over answered generation %r, and only the "
+                           "generation the engine closed tells this cycle's rows from an hour of somebody else's"
+                           % (gen,))
+    if number <= 0:
         return os.path.join(out_dir, "l8tap-dim*-card*.bin")
-    return os.path.join(out_dir, "l8tap-dim*-g%s-card*.bin" % int(gen))
+    return os.path.join(out_dir, "l8tap-dim*-g%s-card*.bin" % number)
 
 
 def seat_counts(reply):
@@ -382,6 +471,30 @@ def pair_seat_totals(windows, key):
         for seat, rows in (one.get(key) or {}).items():
             out[str(seat)] = int(out.get(str(seat)) or 0) + int(rows or 0)
     return out
+
+
+def keep_named_pair(win, item, where, pairs_doc):
+    """True when a pair's window can be named; a hand-over that cannot name its own window stops the cycle.
+
+    A manifest row is a pair of GLOBS, and a glob built from a window nobody named points either at nothing or at
+    somebody else's rows -- the exact 8b-4 defect the per-question shape exists to avoid.  So an unnamed hand-over
+    raises HandoverLost (fail-closed, carrying the door's own sentence), and a hand-over that only answered after a
+    retry is LEFT OUT of the manifest: the attempt that timed out may have closed the window the question was asked
+    into, and the attempt that answered may be naming the near-empty one that followed it.  Both facts go into
+    `pairs.problems`, which `judge` reads, so a dropped pair is news and not a silence.
+    """
+    answer = win or {}
+    if not answer.get("gen_named"):
+        raise HandoverLost("%s: %s" % (where, (answer.get("problems") or ["the door answered nothing"])[0]))
+    if answer.get("needed_retries"):
+        why = ("%s needed %s attempt(s) to answer (%s), so the rows asked into it may sit in the window the first "
+               "reply never named: this pair is left out of the manifest"
+               % (where, answer.get("turn_attempts"),
+                  "; ".join(str(one) for one in (answer.get("turn_notes") or []))))
+        pairs_doc["problems"] = list(pairs_doc.get("problems") or []) + [why]
+        pairs_doc.setdefault("dropped", []).append({"item": str(item), "where": where, "why": why})
+        return False
+    return True
 
 
 def grade_only(port, set_path, responses, json_out, tag):
@@ -1102,21 +1215,43 @@ def main(argv=None, abort=None):
                 doc["tap_dir"] = tap_dir
 
         def close_window(label, expect_rows=True):
-            got = door("/v1/l8/tap", tap_ask("rotate"))
+            got = answer_turn(base, "/v1/l8/tap", tap_ask("rotate"), abort=abort)
             got["label"] = label
             got["closed_rows"] = got.get("closed")
+            got["gen_number"] = whole_number(got.get("gen"))
+            got["rows_number"] = whole_number(got.get("closed_rows"))
             got["leaves"] = window_leaves(got, "file_")
             got["next_leaves"] = window_leaves(got, "next_file_")
             got["seat_rows"] = seat_counts(got)
             got["expected_rows"] = bool(expect_rows)
-            if got.get("gen") is not None and expect_rows:
-                got["problems"] = list(got["problems"]) + window_problems(got.get("closed_rows"), got.get("gen"), label)
-            elif got.get("gen") is not None and not int(got.get("closed_rows") or 0):
+            named = got["gen_number"] is not None
+            got["gen_named"] = named
+            if not named:
+                # Not an empty window -- a window this cycle cannot name.  The door's own answer becomes the problem
+                # line (judge() and the idle loop's reason both read it) instead of a normal-looking log line and an
+                # int() crash two lines later, which is how the live grow run of 2027-01-01 lost gen_0006.
+                got["problems"] = list(got["problems"]) + [
+                    "the hand-over of %s answered no generation (http %s, %s attempt(s)): %s"
+                    % (label, got.get("http"), got.get("turn_attempts"), got.get("why") or "nothing said")]
+            elif expect_rows:
+                got["problems"] = (list(got["problems"])
+                                   + window_problems(got["closed_rows"], got["gen_number"], label))
+                if got["needed_retries"]:
+                    got["problems"] = list(got["problems"]) + [
+                        "the hand-over of window %s (%s) needed %s attempt(s) (%s), so the leaves it names may not "
+                        "be the ones this pass was asked into"
+                        % (got["gen_number"], label, got["turn_attempts"],
+                           "; ".join(str(one) for one in (got.get("turn_notes") or [])))]
+            elif got["rows_number"] == 0:
                 got["note"] = ("window %s handed over nothing, which is what it was asked to do"
-                               % got.get("gen"))
-            doc["windows"][str(got.get("gen"))] = got
-            log("window %s (%s) closed with %s row(s): %s" % (got.get("gen"), label, got.get("closed_rows"),
-                                                              " ".join(os.path.basename(one) for one in got["leaves"])))
+                               % got["gen_number"])
+            doc["windows"][str(got["gen_number"]) if named else "unnamed (%s)" % label] = got
+            if named:
+                log("window %s (%s) closed with %s row(s): %s" % (got["gen_number"], label, got["closed_rows"],
+                                                                  " ".join(os.path.basename(one)
+                                                                           for one in got["leaves"])))
+            else:
+                log("window (%s) closed with no generation to name: %s" % (label, got["problems"][-1]))
             return got
 
         forward, hinted_set_path, closed_a, closed_b = {}, "", {}, {}
@@ -1192,6 +1327,8 @@ def main(argv=None, abort=None):
             pairs_doc = {"mode": "per_item_suffix" if align else "whole_pass",
                          "manifest": pair_manifest_path(args.out_dir), "asked": 0, "ids": [], "uncovered": [],
                          "windows": [], "problems": [], "code_tokens": bool(args.code_tokens)}
+            doc["pairs"] = pairs_doc            # live from here: a hand-over lost INSIDE the loop still has to be
+                                                # readable in the run document, and this dict is mutated in place
             if align:
                 # One question per window on both sides.  Then a row in the plain window can only be that question's
                 # token, the hinted window's same token sits `H` places higher (H = the endpoint's two prompt_tokens
@@ -1239,6 +1376,8 @@ def main(argv=None, abort=None):
                                                 "pair_plain_%s" % safe, args.temperature, args.max_tokens,
                                                 args.reasoning)
                     plain_win = close_window("the plain window for %s" % one, expect_rows=False)
+                    if not keep_named_pair(plain_win, one, "the plain window for %s" % one, pairs_doc):
+                        continue
                     hinted_single, _c = pilot.hinted_items(single, {one: str(want.get(one) or "")},
                                                            os.path.join(args.out_dir, "pairs",
                                                                        "%s.hinted.jsonl" % safe))
@@ -1247,6 +1386,8 @@ def main(argv=None, abort=None):
                                                  "pair_hinted_%s" % safe, args.temperature, args.max_tokens,
                                                  args.reasoning)
                     hinted_win = close_window("the hinted window for %s" % one, expect_rows=False)
+                    if not keep_named_pair(hinted_win, one, "the hinted window for %s" % one, pairs_doc):
+                        continue
                     q = int((plain_meta.get("prompt_tokens") or {}).get(one) or 0)
                     qh = int((hinted_meta.get("prompt_tokens") or {}).get(one) or 0)
                     if q <= 0 or qh <= q:
@@ -1264,7 +1405,15 @@ def main(argv=None, abort=None):
                                                  "hinted_rows": dict(hinted_win.get("seat_rows") or {}),
                                                  "plain_problems": list(plain_meta.get("problems") or []),
                                                  "hinted_problems": list(hinted_meta.get("problems") or [])})
-                pairs_doc["ids"], pairs_doc["asked"] = chosen, len(chosen)
+                pairs_doc["ids"] = [str(row.get("item") or "") for row in manifest]
+                pairs_doc["asked"] = len(manifest)
+                if chosen and not manifest:
+                    # Every pair of this cycle is suspect: not one hand-over can account for the rows that were asked
+                    # into it.  The manifest would then name nothing, and windows 1 and 2 are NOT a substitute here
+                    # (in this shape window 1 is the forward pass), so the cycle stops with the reason instead.
+                    raise HandoverLost("none of this cycle's %d pair window-pair(s) answered a window this cycle can "
+                                       "name: %s" % (len(chosen),
+                                                      "; ".join(str(one) for one in (pairs_doc["problems"][:3]))))
                 if chosen:
                     kc.dump_json(pairs_doc["manifest"], {"stage": "8b-4.pairs", "seat_spec": spec,
                                                          "alignment_mode": "per_item_suffix", "pairs": manifest})
@@ -1554,6 +1703,17 @@ def main(argv=None, abort=None):
             aborted = "%s: %s" % (type(exc).__name__, exc)
             doc["traceback"] = traceback.format_exc()[-1200:]
         log("aborted: %s" % aborted)
+        # A lost hand-over leaves the tap holding the window it just opened, and the next cycle's first rotate closes
+        # that window as "the boot's own" -- the one shape this cycle marks expect_rows=False, which is safe to
+        # discard.  Ask the door once more, never raising, so the run document says where the tap stands instead of
+        # leaving the reader to guess whether the server is holding an unnamed window right now.
+        if isinstance(exc, HandoverLost) and doc.get("tap_door"):
+            try:
+                doc["tap_after_loss"] = door("/v1/l8/tap", tap_ask("status"), timeout=8.0)
+            except Exception as inner:                            # noqa: BLE001 - the reason is already written
+                doc["tap_after_loss"] = {
+                    "problems": ["the tap status after the lost hand-over raised %s: %s"
+                                 % (type(inner).__name__, inner)]}
         # And a crash after a successful apply has to leave the engine where the operator put it, not on a
         # difference this run never certified.  The live run of 2026-12-30 is exactly that: the adopt raised, the
         # way-back reload below was skipped, and 8002 went on serving with `gen 1` -- the temp ledger -- inside it.
