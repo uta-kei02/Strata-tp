@@ -43,7 +43,7 @@ DEPLOY = os.path.join(SCRIPTS, "deploy_prod_8010_grow.sh")
 CTL = os.path.join(SCRIPTS, "prod_8010_ctl.sh")
 
 STAGE_BIN = os.path.join(WORK, "logs", "tmp", "gatec_step1", "stage_strata", "engine", "strata-split-2-sm75")
-STAGE_MD5 = "6634cdbfaf9d03e5b5640f87492835a8"                   # logs/tmp/s8z_o1_gateB.txt（Step 8z Phase O1 の host 側だけ。SASS 0 行差分）
+STAGE_MD5 = "91bec11109cec7b02d9b9dcc45bd2594"                   # logs/tmp/s8z_o2_gateB.txt（Step 8z Phase O2 の host 側だけ。SASS 0 行差分）
 GROW_DEFAULT_KNOBS = {"FNX_ZERO_BOOT_HYDRATE_ROWS": "1024",
                       # The bound stopped being a measured number and became a measured machine: cold_budget_mib()
                       # (src/zero_boot.hpp:198-221) answers unset / empty / "auto" with the host RAM planner's own
@@ -205,7 +205,11 @@ def desk_env(root, extra=None):
                 "ZB_PF_CUT_HOST",
                 "MLOCK_MAX_GIB", "MEM_SWAP_MAX", "CPU_PCT", "MEM_CAP_GIB",
                 "FNX_L3_CAP_MIB", "STRATA_TP_MLOCK_MAX_GIB", "STRATA_TP_MEM_SWAP_MAX",
-                "STRATA_TP_CPU_PCT", "STRATA_TP_MEM_CAP_GIB"):
+                "STRATA_TP_CPU_PCT", "STRATA_TP_MEM_CAP_GIB",
+                # Phase O2's pinned ceiling: grow deliberately sets NOTHING for it, so a developer's shell that
+                # happens to carry FNX_L3_COW_MIB would otherwise plan an overlay the production boot has no idea
+                # it was about to pin (src/l3_cow.hpp reads the name exactly once, at boot).
+                "L3_COW_MIB", "FNX_L3_COW_MIB"):
         env.pop(key, None)
     for key, value in (extra or {}).items():
         env[key] = str(value)
@@ -504,7 +508,8 @@ class ControllerPlanTestCase(unittest.TestCase):
                      "FNX_L2_DYN_N",
                      "FNX_ZB_PF_DIRECT", "FNX_L3_FAST_PIN", "FNX_L2_INIT_HOT", "FNX_L2_DYN_WARMUP",
                      "FNX_L2_DYN_WARMUP_LOOKS",
-                     "FNX_PF_ROWS", "FNX_L3_CHUNK_MIB", "FNX_LOAD_TRACE", "FNX_PF_PASS", "FNX_L2_GIB"):
+                     "FNX_PF_ROWS", "FNX_L3_CHUNK_MIB", "FNX_LOAD_TRACE", "FNX_PF_PASS", "FNX_L2_GIB",
+                     "FNX_L3_COW_MIB"):
             self.assertIn("-u %s" % knob, plan, "%s is not stripped for classic:\n%s" % (knob, plan))
             self.assertNotIn("%s=" % knob, plan, "%s is still being set for classic:\n%s" % (knob, plan))
         self.assertIn("STRATA_TP_HOME=%s" % os.path.join(self.root, "Strata"), plan)
@@ -1296,6 +1301,60 @@ class ControllerPlanTestCase(unittest.TestCase):
         for eng in ("FNX_L2_DEFER_CONTRACT", "FNX_L2_DEFER_MARGIN_GIB"):
             self.assertIn("-u %s" % eng, classic_plan, "classic inherits %s\n%s" % (eng, classic_plan))
             self.assertNotIn("%s=" % eng, classic_plan, "classic is still being told %s\n%s" % (eng, classic_plan))
+
+    def test_the_pinned_overlay_ceiling_is_named_only_when_the_operator_names_it(self):
+        """Step 8z Phase O2: FNX_L3_COW_MIB is a ceiling, and grow's default is to build no table at all.
+
+        The overlay is where an expert row distilled after boot reaches the cards without touching the original GGUF
+        (src/l3_cow.hpp, and POST /v1/l3/cow through server.py).  Its pinned ceiling is read ONCE, at boot
+        (src/l3_cow.hpp::mib() caches it), and 0 means "no table, no allocation, not one byte of behaviour moved".
+        So the controller sets nothing for it: a grow default would be an overlay nobody has measured on a 56 GiB
+        cgroup yet, and the 8010 of this branch runs with the door shut.  What has to hold is the three-layer
+        contract: the operator's L3_COW_MIB reaches the engine under the engine's own name, a value the C++ parse
+        would throw away is refused here with 66 (auto, a decimal, a negative, one over the 64 GiB ceiling), and
+        classic -- which never learned the word -- has the name removed entirely.
+        """
+        def plan_of(out):
+            return [one for one in out.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+
+        plain = self.ctl("start", "zeroboot-grow", "--dry-run")
+        self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+        self.assertNotIn("FNX_L3_COW_MIB=", plan_of(plain.stdout),
+                         "an overlay the operator never named must not be pinned by default\n%s" % plain.stdout)
+
+        named = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L3_COW_MIB": "4096"})
+        self.assertEqual(named.returncode, 0, named.stdout + named.stderr)
+        self.assertIn("FNX_L3_COW_MIB=4096", plan_of(named.stdout),
+                      "the operator's short name has to reach the engine under the name the engine reads")
+
+        # 0 is a declaration, not "unset wearing a number": writing it is the operator pinning nothing on purpose
+        zero = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L3_COW_MIB": "0"})
+        self.assertEqual(zero.returncode, 0, zero.stdout + zero.stderr)
+        self.assertIn("FNX_L3_COW_MIB=0", plan_of(zero.stdout), "an explicit 0 is the switch, stated")
+
+        # the ceiling itself: src/l3_cow.hpp's kCowMibCeiling is 65,536 MiB, and it CLAMPS a bigger number rather
+        # than refusing it. Here is where the operator is told instead of being quietly rounded down.
+        at_top = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L3_COW_MIB": "65536"})
+        self.assertEqual(at_top.returncode, 0, at_top.stdout + at_top.stderr)
+        self.assertIn("FNX_L3_COW_MIB=65536", plan_of(at_top.stdout))
+
+        for garbage in ("auto", "AUTO", "4096.0", "1.5", "-1", "65537", "lots", "4 GiB", ""):
+            bad = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L3_COW_MIB": garbage})
+            if garbage == "":
+                # an explicitly EMPTY value is the switch being off on both sides (l3_cow.hpp::parse_mib), so the
+                # controller passes the nothing through rather than inventing a number
+                self.assertEqual(bad.returncode, 0, "an empty L3_COW_MIB is the operator saying nothing\n%s" % bad.stdout)
+                self.assertNotIn("FNX_L3_COW_MIB=", plan_of(bad.stdout))
+                continue
+            self.assertEqual(bad.returncode, 66, "the ceiling took L3_COW_MIB=%r\n%s" % (garbage, bad.stdout + bad.stderr))
+            self.assertIn("L3_COW_MIB", bad.stdout + bad.stderr)
+
+        classic = self.ctl("start", "classic", "--dry-run", extra={"FNX_L3_COW_MIB": "4096", "L3_COW_MIB": "4096"})
+        self.assertEqual(classic.returncode, 0, classic.stdout + classic.stderr)
+        classic_plan = [one for one in classic.stdout.splitlines() if "run_strata_prod_8010.sh" in one][0]
+        self.assertIn("-u FNX_L3_COW_MIB", classic_plan,
+                      "classic would inherit an overlay it cannot read\n%s" % classic_plan)
+        self.assertNotIn("FNX_L3_COW_MIB=", classic_plan, "classic is still being told the ceiling\n%s" % classic_plan)
 
     def test_the_relay_frame_is_said_to_the_launcher_and_not_only_to_the_environment(self):
         """FNX_L2_DYN_N has to be named on the command line, or the production conf answers 64.

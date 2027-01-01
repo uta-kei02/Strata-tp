@@ -78,6 +78,16 @@ long long seats_free();
 // pays one read and changes nothing.
 bool span_live(size_t off, size_t bytes);
 
+// Step 8z Phase O2 (src/l3_cow.hpp): where a SEATED row's bytes lie inside the arena, so a revised expert can be
+// written into the seat it already holds instead of waiting for the tier to trade it out. `dst` is that row's first
+// byte; its two halves sit at dst and dst + dn_off, exactly as the arena cut them. False -- and `dst` untouched --
+// when no banked arena is up, when the row is not seated, when a bank lease owns the tier, or when a demote or a
+// promote is crossing: the lease's own mutex is taken with try_lock and never waited on, so a caller on a decode
+// boundary cannot invert the lease -> table order (l2_offload.cu:2229). `bytes` is the row's whole length: a span
+// whose bank is unmapped is refused too, because writing into it is what faults. The caller writes with cudaMemcpy --
+// the arena is device-only access (l2_banks.cu:167-190) and a host memcpy into it faults.
+bool seat_ptr(int i, size_t bytes, char*& dst);
+
 struct Status {
     bool enabled = false;          // the arena is banked
     std::string state = "unavailable";   // active | partial_l3 | demoted_l3 | unavailable

@@ -54,6 +54,7 @@
 #include "../src/l6_idle.hpp"
 #include "../src/l2_bank_class.hpp"
 #include "../src/l2_banks.hpp"
+#include "../src/l3_cow.hpp"   // Step 8z Phase O2: FNX_L3_COW_MIB, and what the overlay is holding
 #include "../src/l2_offload.hpp"
 #include "../src/l2_sim_trace.hpp"
 #include "../src/load_trace.hpp"
@@ -1586,6 +1587,31 @@ struct Server {
                 }
                 continue;
             }
+            // Step 8z Phase O2 (docs/step8z_generalized_tier_autotuning.md sec.10): the L3 copy-on-write table, read
+            // and rewritten while the engine serves. One line, four answers, the same shape as L2FOLD and L8TAP above
+            // because this thread is the one that decodes -- so a command read here lands between windows, which is
+            // where a seat may move. `status` moves nothing; `install manifest=<path> blob=<path>` applies one
+            // manifest as ONE change (every row staged, and only then every seat moved); `revert row=card:layer:expert`
+            // hands one expert's original back; `revert_all` hands all of them back. A refusal names the rule and
+            // leaves the table exactly as it was. A run with FNX_L3_COW_MIB unset does not take the line at all --
+            // "no such door", the same answer L4RELOAD and L2FOLD give -- so a front end can tell a shut door from a
+            // door that refused it.
+            if (cmd == "L3COW") {
+                try {
+                    const std::string action = l2_word(line, "action", "status");
+                    if (!fnx::cow::on())
+                        say("ERR L3COW: FNX_L3_COW_MIB is 0: this run pins no revised rows, so it has no overlay to read");
+                    else {
+                        std::string out;
+                        const int ok = e.l3_cow(action, l2_raw(line, "manifest", ""), l2_raw(line, "blob", ""),
+                                                l2_raw(line, "row", ""), out);
+                        say(std::string("L3COW ok=") + (ok ? "1" : "0") + out);
+                    }
+                } catch (const std::exception& ex) {
+                    say("ERR " + cmd + std::string(": ") + ex.what());
+                }
+                continue;
+            }
             if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
                 say("ERR " + cmd + ": not supported by sfnx");
                 continue;
@@ -1819,7 +1845,10 @@ int main(int argc, char** argv) {
         // live process. Both are knobs the operator set before the boot, so nothing here opens a door on its own.
         say("INFO l2_fold=" + std::string(fnx::deltafold::on() ? "1" : "0") +
             " l2_fold_wired=" + std::string(fnx::l2::pf::fold_armed() ? "1" : "0") +
-            " l8_tap=" + std::string(fnx::l8tap::armed() ? "1" : "0"));
+            " l8_tap=" + std::string(fnx::l8tap::armed() ? "1" : "0") +
+            // Step 8z Phase O2: the copy-on-write door, said only when the operator armed it. Unset or 0 -- every run
+            // that has ever booted -- this adds nothing at all to the line, and a front end never sends L3COW.
+            (fnx::cow::on() ? " l3_cow=1 mib=" + std::to_string((long long) fnx::cow::mib()) : ""));
         // Step 5b: the platter bank a refused row keeps asking for, brought onto the working drive while the run goes
         // on answering tokens (src/l4_stage.hpp). Armed, the ear goes up and one worker starts; off -- every run that
         // has ever booted -- both lines answer on one test each, so no thread, no job book and no word appears.

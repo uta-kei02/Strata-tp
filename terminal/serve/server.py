@@ -833,6 +833,11 @@ L4_ANSWER_PREFIXES = ("L4RELOAD ", "ERR L4RELOAD:")
 # the same reason the tier's and the catalog's lines do (see :1263).
 FOLD_ANSWER_PREFIXES = ("L2FOLD ", "ERR L2FOLD:")
 TAP_ANSWER_PREFIXES = ("L8TAP ", "ERR L8TAP:")
+# Step 8z Phase O2's control answer: the L3 copy-on-write overlay (sfnx.cpp:1599's L3COW, src/engine.cu:2904's
+# Engine::l3_cow).  Installing or reverting a revised expert row moves seats, which is an exchange and never part
+# of somebody's tokens, so it rides the same side queue for the same reason -- and a run with FNX_L3_COW_MIB unset
+# answers `ERR L3COW:` ("no such door"), which has to be recognisable as the refusal rather than as text.
+COW_ANSWER_PREFIXES = ("L3COW ", "ERR L3COW:")
 # how the banks come back from a demote.  "restore" is the ordinary hand-back: the weights that stood on those
 # banks are put back on them.  "empty" hands back the *slots* - the memory is mapped again, the cold weights are
 # not, and the tier's own scoring fills the slots from L3 with whatever the next words will actually fire.  A
@@ -1267,7 +1272,8 @@ class StrataEngine:
                 self._tap_route(line)                   # whose hidden states these are; never part of the answer
                 continue
             if (line.startswith(L2_ANSWER_PREFIXES) or line.startswith(L4_ANSWER_PREFIXES)
-                    or line.startswith(FOLD_ANSWER_PREFIXES) or line.startswith(TAP_ANSWER_PREFIXES)):
+                    or line.startswith(FOLD_ANSWER_PREFIXES) or line.startswith(TAP_ANSWER_PREFIXES)
+                    or line.startswith(COW_ANSWER_PREFIXES)):
                 l2_q.put(line)              # the tier's own answer (and the catalog's), never a token of anybody's
                 continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
@@ -1684,7 +1690,49 @@ class StrataEngine:
                 raise ValueError("action: status or rotate")
             return self._l4_cmd("L8TAP action=" + act, timeout, "L8TAP")
 
-    def _l4_cmd(self, cmd: str, timeout: float, word: str = "L4RELOAD") -> dict:
+    # ------------------------------------------------------------------ the L3 copy-on-write overlay, on a live engine
+    # (Step 8z Phase O2: sfnx.cpp:1599's L3COW -> Engine::l3_cow, src/engine.cu:2904).  A distilled, natively
+    # quantized expert row is a row that was written AFTER this engine booted, and until now the cards could only
+    # read one by booting again: the overlay leaves the original GGUF and every .bank128 untouched and answers L3,
+    # L2 and the L1 host pairs from one pinned revision table instead (src/l3_cow.hpp).  install / revert /
+    # revert_all land on the same quiet boundary the fold reload and the tap hand-over land on -- src/
+    # l2_naturalize.hpp:609's four conditions, lease_zero included -- so a 128 MiB bank the growth loop is still
+    # holding is never rewritten behind its back, and a refusal leaves the table exactly as it was.
+    def l3_cow(self, action: str = "status", manifest: str = "", blob: str = "", row: str = "",
+               timeout: float = 30.0) -> dict:
+        """`L3COW [action=status|install|revert|revert_all] [manifest=.. blob=.. | row=card:layer:expert]`.
+
+        `status` moves nothing and answers with the table's own book: `on` / `ceiling_mib` (FNX_L3_COW_MIB) /
+        `pinned_mib` / `rows` / `installs` / `reverts` / `refused` / `gen` / `unclaimed_gib` (what the RAM planner
+        still has uncounted) / `storage` (which allocator bound the table, `none bound` before the model loaded).
+        `install` applies the two files tools/split_l3_cow_pack wrote as ONE change; `revert row=card:layer:expert`
+        hands one expert's original back; `revert_all` hands all of them back at once.  Raises ValueError with the
+        engine's reason -- including "FNX_L3_COW_MIB is 0", which is this run having no such door at all -- and
+        EngineDied when the process ended."""
+        with self._exclusive_control():
+            act = str(action or "status").strip().lower()
+            if act not in ("status", "install", "revert", "revert_all"):
+                raise ValueError("action: status, install, revert or revert_all")
+            line = "L3COW action=" + act
+            for word, value in (("manifest", manifest), ("blob", blob), ("row", row)):
+                text = str(value or "").strip()
+                if not text:
+                    continue
+                # the engine's reader cuts the line on spaces, so a path with a space in it is refused here rather
+                # than arriving as a half name and installing somebody else's rows
+                if any(ch.isspace() for ch in text):
+                    raise ValueError("row: card:layer:expert, with no spaces" if word == "row"
+                                     else f"{word}: a path with no spaces")
+                line += f" {word}={text}"
+            if act == "install" and not (str(manifest or "").strip() and str(blob or "").strip()):
+                raise ValueError("install wants manifest and blob: the two files the packer wrote")
+            if act == "revert" and not str(row or "").strip():
+                raise ValueError("revert wants row=card:layer:expert")
+            # `why=` (a refusal) and `note=` (the one thing an install could NOT do, engine.cu:2988) are sentences,
+            # not tokens -- and this is the only control line that carries a note, so only this ask asks for it.
+            return self._l4_cmd(line, timeout, "L3COW", free=("why", "note"))
+
+    def _l4_cmd(self, cmd: str, timeout: float, word: str = "L4RELOAD", free: tuple = ("why",)) -> dict:
         """one control line, answered between the windows (the same boundary the tier's lines land on).  One lock and
         the tier's own side queue: one engine, one control exchange at a time, and an answer that cannot be mistaken
         for a token - see `_l2_cmd`, which this follows in every particular.  `word` is the command the answer is
@@ -1713,7 +1761,7 @@ class StrataEngine:
                 if line.startswith("ERR"):
                     raise ValueError(line[4:].strip() or f"the engine refused the {word} command")
                 if line.startswith(word + " "):
-                    return self._l2_parse(line, word + " ")
+                    return self._l2_parse(line, word + " ", free)
                 if time.time() > deadline:
                     raise EngineDied(f"the engine did not answer the {word} command")
 
@@ -1761,15 +1809,22 @@ class StrataEngine:
         return q
 
     @staticmethod
-    def _l2_parse(line: str, prefix: str = "L2 ") -> dict:
+    def _l2_parse(line: str, prefix: str = "L2 ", free: tuple = ("why",)) -> dict:
         """`L2 ok=1 state=active tier_free_mib=8123 ... [why=free text]` -> a dict.  `why` is the engine's own
         sentence and the last key on the line, so it is cut out before the k=v walk (it holds spaces).  The same walk
         reads `L4RELOAD ok=1 gen=..` (src/l4_reload.hpp's fields()), which is why the command word is a parameter."""
         out: dict = {}
         head, why = line[len(prefix):].rstrip("\r\n"), ""
-        cut = head.find(" why=")
+        # every free-text key is cut out before the k=v walk, because a sentence holds spaces.  `why` is the only one
+        # any line has carried until Step 8z Phase O2 added `note` to L3COW (src/engine.cu:2988); whoever asks names
+        # what may be prose, so a line that never promised a sentence cannot start reading one.
+        cut, free_key = -1, ""
+        for name in free:
+            at = head.find(" " + name + "=")
+            if at >= 0 and (cut < 0 or at < cut):
+                cut, free_key = at, name
         if cut >= 0:
-            why, head = head[cut + 5:], head[:cut]
+            why, head = head[cut + len(free_key) + 2:], head[:cut]
         for kv in head.split():
             k, _, v = kv.partition("=")
             if not k:
@@ -1786,7 +1841,7 @@ class StrataEngine:
             except ValueError:
                 out[k] = v
         if why:
-            out["why"] = why
+            out[free_key or "why"] = why
         return out
 
     def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
@@ -5965,6 +6020,15 @@ class Service:
         info = getattr(self.engine, "info", None) or {}
         return "l8_tap" in info and str(info.get("l8_tap")) == "1"
 
+    def _engine_has_cow(self) -> bool:
+        """Does the running engine speak the copy-on-write overlay?  Same rule as the two above: it says so with its
+        own INFO word, `l3_cow=1` (tools/sfnx.cpp:1851), which the front end prints exactly when FNX_L3_COW_MIB is
+        above 0 -- the ceiling of a table that pins nothing is not a door, and a run with the knob unset answers ERR
+        on the control line as well ("no such door"), so an endpoint can still tell a shut door from a door that
+        refused the change it was asked for."""
+        info = getattr(self.engine, "info", None) or {}
+        return "l3_cow" in info and str(info.get("l3_cow")) == "1"
+
     def l2_fold(self, action: str = "status", ledger: str = "", timeout_s: float | None = None) -> dict:
         """POST /v1/l2/fold: the `LOWRANK_DELTA` ledger, re-read between the windows without restarting anything
         (Step 8b-3, Engine::fold_source_reload).  A distilled difference used to be readable exactly once per process
@@ -6041,6 +6105,55 @@ class Service:
         if move:
             print(f"[strata] tap window {view.get('gen')} closed with {view.get('closed')} row(s); "
                   f"generation {view.get('next_gen')} now open", flush=True)
+        return view
+
+    def l3_cow(self, action: str = "status", manifest: str = "", blob: str = "", row: str = "",
+               timeout_s: float | None = None) -> dict:
+        """POST /v1/l3/cow: the L3 copy-on-write overlay, read and rewritten on a server that is not allowed to
+        restart (Step 8z Phase O2, Engine::l3_cow).  The overlay is how a row distilled online reaches the cards:
+        the original GGUF and every .bank128 stay byte-for-byte untouched, and the revision is what every tier is
+        asked for afterwards -- src/expert_fill.hpp:209 answers from it, so the L3 pool, the L2 banks' fill_seats(),
+        the prefill cut and the L1 host pairs all follow without knowing the word.
+
+        `status` is a poll and waits for nothing: it answers with the ceiling, what is pinned, the row count and the
+        generation.  `install` / `revert` / `revert_all` move seats, so they take the FIFO first exactly as a fold
+        reload and a tap rotation do -- the request that is decoding finishes first, 409 when it will not within the
+        wait -- and the engine only writes on a quiet boundary (src/l2_naturalize.hpp:609).  A lease still held by
+        the growth loop is that boundary saying not yet: the answer is a 409 with the engine's own sentence and
+        nothing moved.  Raises ValueError when this engine has no such door (FNX_L3_COW_MIB unset or 0)."""
+        if not hasattr(self.engine, "l3_cow") or not self._engine_has_cow():
+            raise ValueError("this engine pins no revised rows "
+                             "(start it with FNX_L3_COW_MIB above 0; 0 is the switch being off)")
+        if not self.loaded():
+            raise ValueError("the model is not loaded")
+        act = str(action or "status").strip().lower()
+        if act not in ("status", "install", "revert", "revert_all"):
+            raise ValueError("action: status, install, revert or revert_all")
+        wait = (self.fold_wait_s if timeout_s is None
+                else max(0.0, min(float(timeout_s), self.FOLD_WAIT_MAX_S)))
+        move = act != "status"                            # a poll never queues behind a streaming answer
+        if move and not self.fifo.acquire(timeout=wait):
+            raise ModelBusy("a request is still running; the copy-on-write overlay waits for its window")
+        try:
+            raw = self.engine.l3_cow(act, manifest, blob, row, timeout=wait)
+        finally:
+            if move:
+                self.fifo.release()
+        ok = bool(raw.get("ok"))
+        view = dict(raw)
+        view.update({"status": "ok" if ok else "refused", "ok": ok,
+                     "took_ms": float(raw.get("took_ms") or 0.0)})
+        if move:
+            if ok:
+                print(f"[strata] l3 cow {act}: ok=True rows {view.get('rows')} gen {view.get('gen')} "
+                      f"pinned {view.get('pinned_mib')} MiB host pairs {view.get('pairs')} "
+                      f"first-tier seats {view.get('first_tier_seats')} arena rows {view.get('arena_rows')}"
+                      + (f" -- {view.get('note')}" if view.get("note") else "")
+                      + f" ({view['took_ms']:.0f} ms)", flush=True)
+            else:
+                # a refusal moved nothing, so the only number worth printing is the one the table kept
+                print(f"[strata] l3 cow {act}: refused -- {view.get('why') or 'nothing moved'} "
+                      f"({view['took_ms']:.0f} ms)", flush=True)
         return view
 
     def jit_status(self) -> dict:
@@ -10523,6 +10636,63 @@ def make_handler(svc: Service):
                         self._json(503, {"error": {"type": "server_error",
                                                    "message": out.get("why") or "nothing changed"},
                                          **out})
+                        return
+                    self._json(200, out)
+                    return
+                if path == "/v1/l3/cow":                 # Step 8z Phase O2: revised expert rows, on a live engine
+                    if not self._own_page("the L3 copy-on-write overlay can be read and rewritten"):
+                        return
+                    try:
+                        act = req.get("action", "status")
+                        if act is None:
+                            act = "status"
+                        if not isinstance(act, str):
+                            raise ValueError('action: "status", "install", "revert" or "revert_all"')
+                        act = act.strip().lower()
+                        if act not in ("status", "install", "revert", "revert_all"):
+                            raise ValueError('action: "status", "install", "revert" or "revert_all"')
+                        field = {}
+                        for word in ("manifest", "blob", "row"):
+                            value = req.get(word, "")
+                            if value is None:
+                                value = ""
+                            if not isinstance(value, str):
+                                raise ValueError('row: "card:layer:expert"' if word == "row"
+                                                 else f"{word}: a path, or null")
+                            value = value.strip()
+                            # the control line is cut on spaces, so a name with one in it would arrive as half a
+                            # name and could install a different expert than the one that was asked for
+                            if any(ch.isspace() for ch in value):
+                                raise ValueError(f"{word}: a value with no spaces")
+                            field[word] = value
+                        if act == "install" and not (field["manifest"] and field["blob"]):
+                            raise ValueError("install wants manifest and blob: the two files the packer wrote")
+                        if act == "revert" and not field["row"]:
+                            raise ValueError('revert wants row="card:layer:expert"')
+                        tmo = req.get("timeout_s")
+                        if tmo is not None and (isinstance(tmo, bool) or not isinstance(tmo, (int, float)) or tmo < 0):
+                            raise ValueError("timeout_s: seconds, 0 or more, or null")
+                        out = svc.l3_cow(act, field["manifest"], field["blob"], field["row"],
+                                         float(tmo) if tmo is not None else None)
+                    except ModelBusy as e:
+                        self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
+                        return
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                        return
+                    except ValueError as e:
+                        # no such door (FNX_L3_COW_MIB unset), or a body this run will not take: 400, nothing moved
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                        return
+                    if not out.get("ok"):
+                        why = str(out.get("why") or "")
+                        # a boundary that is not quiet YET is a busy server, not a broken one: the growth loop reads
+                        # this as "come back after your lease is home" and retries, and nothing moved meanwhile
+                        quiet = why.startswith("not a quiet boundary")
+                        self._json(409 if quiet else 503,
+                                   {"error": {"type": "model_busy" if quiet else "server_error",
+                                              "message": why or "nothing changed"},
+                                    **out})
                         return
                     self._json(200, out)
                     return

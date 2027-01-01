@@ -466,6 +466,9 @@ struct PlanEnv {
     double mlock_gib = -1.0;    // STRATA_TP_MLOCK_MAX_GIB: <0 auto, 0 lock nothing, N lock at most N GiB of tables
     double l3_cap_mib = -1.0;   // FNX_L3_CAP_MIB, per card: <0 auto, N that many MiB on every card
     bool strict = true;         // the guard's voice: refuse when the plan does not fit the room
+    double cow_gib = 0.0;       // the L3 copy-on-write overlay's promise, in GiB: RAM it will pin and has not
+                                // pinned yet. 0 (the default, and every run that never turned FNX_L3_COW_MIB on)
+                                // takes part in no arithmetic below, byte for byte
 };
 
 struct Plan {
@@ -480,7 +483,8 @@ struct Plan {
     double mlock = 0.0;        // how much of `tables` the plan can lock inside `room`
     double l3_total = 0.0;     // the cold pool's bound across the cards
     double l3_per_card = 0.0;  // ... and the number that goes into FNX_L3_CAP_MIB
-    double need = 0.0;         // mlock + l3_total + anon
+    double cow = 0.0;          // the copy-on-write overlay's share of the room (PlanEnv's cow_gib)
+    double need = 0.0;         // mlock + l3_total + anon + cow
     double left = 0.0;         // room - need: negative exactly when refused
     int ncard = 1;
     bool cgroup_bound = false;    // the cap came from cgroup memory.max rather than from the operator
@@ -517,7 +521,14 @@ constexpr double kPlanCacheKeepGiB = 10.5;
 //                                                                        4.3-5.8 ms a window in embed (the probe's
 //                                                                        decprof), a cold row costs milliseconds in
 //                                                                        wait_l3 at the very worst
-//   need    = mlock + l3 + anon, and refused iff strict and need > room
+//   cow     = PlanEnv's cow_gib, taken out of the room BEFORE the pool and the tables bid on it: the L3
+//             copy-on-write overlay (src/l3_cow.hpp) keeps its revised rows page-locked for the whole run, because
+//             cpu_host_gu / cpu_host_dn is what a card DMAs an L1 promotion out of (src/moe.cuh:110-113) and a
+//             pageable block would put that promotion behind a copy. It is a promise rather than a debt only until
+//             a row lands, so what is subtracted here is the headroom the overlay has not taken -- the part it has
+//             taken is already in `self`, counted once by self_nonreclaimable_bytes() through VmLck. FNX_L3_COW_MIB
+//             unset leaves cow_gib 0.0, and subtracting 0.0 from a double changes no branch of the arithmetic.
+//   need    = mlock + l3 + anon + cow, and refused iff strict and need > room
 //   left    = room - need. When the plan leaves room idle the pool may take it, but only down to a PAGE-CACHE
 //             RESERVATION (kPlanCacheKeepGiB below), never into it -- and only when the operator did not name the
 //             number themselves. The 2027-01-01 grow A/B priced the difference: the arm that planned
@@ -540,6 +551,9 @@ inline Plan plan(const MemSnap& mem, const ModelSnap& mdl, const PlanEnv& env) {
     const double held = mem.mem_total_gib - mem.mem_avail_gib;
     p.others = held - p.self > 0.0 ? held - p.self : 0.0;
     p.room = p.hard - p.others;
+    // the overlay's promise, before anything else bids: see the rule above. Clamped, because a caller that names a
+    // negative number is not describing a reservation.
+    p.cow = env.cow_gib > 0.0 ? env.cow_gib : 0.0;
     p.anon = 0.04 * p.hard > 1.5 ? 0.04 * p.hard : 1.5;
     // the pool's bound: 30% of the box, never more than 24 GiB, and never under 2 GiB unless the box cannot pay 2
     const double l3_bound = 0.30 * p.hard < 24.0 ? 0.30 * p.hard : 24.0;
@@ -551,13 +565,14 @@ inline Plan plan(const MemSnap& mem, const ModelSnap& mdl, const PlanEnv& env) {
         p.l3_total = (env.l3_cap_mib / 1024.0) * (double) p.ncard;   // the knob is per card; the account is not
     // what the tables may take is what is left after the pool and the anonymous set, and never more than the tables
     p.mlock_auto = env.mlock_gib < 0.0;
-    const double budget = p.room - p.l3_total - p.anon > 0.0 ? p.room - p.l3_total - p.anon : 0.0;
+    const double avail = p.room - p.cow > 0.0 ? p.room - p.cow : 0.0;
+    const double budget = avail - p.l3_total - p.anon > 0.0 ? avail - p.l3_total - p.anon : 0.0;
     p.mlock = p.mlock_auto ? (p.tables < budget ? p.tables : budget)
                            : (env.mlock_gib < p.tables ? env.mlock_gib : p.tables);
     if (p.mlock < 0.0) p.mlock = 0.0;
     // an idle 8 GiB buys nothing but a deeper pool, and the pool is the one number that grows without costing boot
     // time, because a row is mapped when it is asked for rather than when the bound was set
-    const double left_before = p.room - (p.mlock + p.l3_total + p.anon);
+    const double left_before = avail - (p.mlock + p.l3_total + p.anon);
     if (p.l3_auto) {
         // what the page cache can give up, and no more: the pool stops at the reservation rather than taking half of
         // whatever happened to be idle, which is the rule that let the 2027-01-01 arm plan 14.4 GiB of locked pool on
@@ -568,7 +583,7 @@ inline Plan plan(const MemSnap& mem, const ModelSnap& mdl, const PlanEnv& env) {
             p.l3_grew = true;
         }
     }
-    p.need = p.mlock + p.l3_total + p.anon;
+    p.need = p.mlock + p.l3_total + p.anon + p.cow;
     p.left = p.room - p.need;
     p.l3_per_card = p.l3_total / (double) p.ncard;
     p.partial_tables = p.tables > 0.0 && p.mlock + 1e-9 < p.tables;
@@ -585,13 +600,18 @@ inline std::string plan_line(const Plan& p) {
         std::snprintf(buf, sizeof(buf), "fnx: plan: /proc/meminfo unread: keeping the operator's numbers as they are");
         return std::string(buf);
     }
+    // The overlay's word, only when there is one: a run with FNX_L3_COW_MIB unset prints exactly the line it has
+    // always printed, so every log reader that has matched it so far keeps matching it.
+    char tail[64];
+    tail[0] = '\0';
+    if (p.cow > 0.0) std::snprintf(tail, sizeof(tail), " cow %.2f", p.cow);
     std::snprintf(buf, sizeof(buf),
                   "fnx: plan: cap %.1f GiB%s hard %.1f self %.1f others %.1f room %.1f | tables %.2f lock %.2f %s%s"
-                  " | l3 %.1f total = %.2f/card %s%s anon %.1f | need %.1f left %.1f -> %s",
+                  " | l3 %.1f total = %.2f/card %s%s anon %.1f |%s need %.1f left %.1f -> %s",
                   p.cap_eff, p.cgroup_bound ? " (cgroup memory.max)" : "", p.hard, p.self, p.others, p.room,
                   p.tables, p.mlock, p.mlock_auto ? "(auto)" : "(named)", p.partial_tables ? " partial-tables" : "",
                   p.l3_total, p.l3_per_card, p.l3_auto ? "(auto)" : "(named)", p.l3_grew ? " grew-with-room" : "",
-                  p.anon, p.need, p.left, p.refused ? "REFUSED" : "ok");
+                  p.anon, tail, p.need, p.left, p.refused ? "REFUSED" : "ok");
     return std::string(buf);
 }
 
@@ -798,6 +818,27 @@ inline double plan_env_num(const char* first, const char* second, double dflt) {
     return end == v ? dflt : x;
 }
 
+// The L3 copy-on-write overlay's promise, in GiB. src/l3_cow.hpp owns the number -- it is the part of that table's
+// pinned ceiling that a revised row has not taken yet -- and this header only ever subtracts it from the room, so the
+// planner never has to know what a revised expert row is. FNX_L3_COW_MIB unset means nobody calls this and the number
+// stays 0.0, which is what keeps every plan line this tree has printed printable unchanged.
+inline std::mutex& cow_reserve_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+inline double& cow_reserve_slot() {
+    static double v = 0.0;
+    return v;
+}
+inline void note_cow_reserve(double gib) {
+    std::lock_guard<std::mutex> lk(cow_reserve_mutex());
+    cow_reserve_slot() = gib > 0.0 ? gib : 0.0;
+}
+inline double cow_reserve_gib() {
+    std::lock_guard<std::mutex> lk(cow_reserve_mutex());
+    return cow_reserve_slot();
+}
+
 inline PlanEnv boot_plan_env() {
     PlanEnv e;
     const double cap = plan_env_num("STRATA_TP_MEM_CAP_GIB", "FNX_RAM_LIMIT_GB", 56.0);
@@ -805,6 +846,7 @@ inline PlanEnv boot_plan_env() {
     e.mlock_gib = plan_env_num("STRATA_TP_MLOCK_MAX_GIB", "FNX_MLOCK_MAX_GIB", -1.0);
     e.l3_cap_mib = plan_env_num("FNX_L3_CAP_MIB", nullptr, -1.0);
     e.strict = tpopt::env_num("FNX_MEM_STRICT", 1.0) != 0.0;
+    e.cow_gib = cow_reserve_gib();
     return e;
 }
 

@@ -1,12 +1,15 @@
-# Step 8z: 機種固定をやめ、箱とモデルから自分で決めるゼロブート（汎用化 M1 / M2 / M3 確定 ＋ Phase O1）
+# Step 8z: 機種固定をやめ、箱とモデルから自分で決めるゼロブート（汎用化 M1 / M2 / M3 確定 ＋ Phase O1 / O2）
 
-対象: `feat/step8z-generalized-m1` のコミット `427880934`（M1 `a25e56128` → M2 `271541b70` → M3 `427880934`）に
-**M3b（5070 `reserve` の 2 段契約、`16b5332d3`）**と **M3b-2（その見積り是正と `prefill: hc read` の OOM 根治、`15685d2a1`）**、
-**M3c（2 段契約の領収書 1 行の印字順訂正）**、その後の **Phase O1（オンライン蒸留 1 段目: `clean` レーン先行と
-非 `park` 空席リフィル、§9）**を足したもの。
-stage バイナリは Phase O1 の `6634cdbfaf9d03e5b5640f87492835a8`（`logs/tmp/s8z_o1_gateB.txt`。M3c は
-`4a37856c91c3dc789682304c18693ab1` で、本番 8010 はその stage で稼働中のまま O1 を確定した ＝ 反映は手元の
-`prod_8010_ctl.sh switch zeroboot-grow`）、
+対象: `feat/online-distill-o2` の実装。土台は `main` `0b7e4bc9b`（PR #28 で `feat/step8z-generalized-m1` をマージ済み）で、
+その上へ **Phase O1 `e30bc19a9`**（オンライン蒸留 1 段目: `clean` レーン先行と非 `park` 空席リフィル、§9）と
+**Phase O2（本コミット）**（オンライン蒸留 2 段目: L3 CoW 改訂オーバーレイと L3→L2→L1 貫通供給、§10）が載る。
+汎用化 M1〜M3c の確定仕様は §0 〜 §8 にまとめてあり、その系譜はコミット `427880934`（M1 `a25e56128` → M2 `271541b70` →
+M3 `427880934`）→ **M3b（5070 `reserve` の 2 段契約、`16b5332d3`）** → **M3b-2（その見積り是正と `prefill: hc read` の
+OOM 根治、`15685d2a1`）** → **M3c（2 段契約の領収書 1 行の印字順訂正）**。
+stage バイナリは Phase O2 の `91bec11109cec7b02d9b9dcc45bd2594`（`logs/tmp/s8z_o2_gateB.txt`。Phase O1 は
+`6634cdbfaf9d03e5b5640f87492835a8`、M3c は `4a37856c91c3dc789682304c18693ab1` で、**本番 8010 は M3c の stage で
+稼働中のまま O1 / O2 を確定した** ＝ O2 までを載せ替えるのは手元の `prod_8010_ctl.sh switch zeroboot-grow`。
+**O2 の新功能はすべて `FNX_L3_COW_MIB=0`（既定）で閉じており、8010 の挙動はこの stage でも 1 バイト変わらない**。
 出荷バイナリ `443db65350dbde071a851c9350f419be`（**本ステップでも上書きしていない**）。
 **M3b の stage `4146e11eb27a2bd5daaec678a902d385` では `zeroboot-grow` が起動に失敗した**（`reserve: settled` 直後の
 64-token ウォームで `sfnx: failed: prefill: hc read: out of memory`、`grow_state_8010/strata-tp.log:44745`)。
@@ -254,18 +257,34 @@ snprintf の固定バッファで文が切れ無いこと」を assert した。
 | `FNX_L2_BANK_CLEAN_FIRST` | 1（零ブート時） | bank `demote` の値付け順。開ファイル（clean）レーンを先に値付け、再構成可能な未改変行を `blk_bytes == 0` で落とす（§9.1） | `0`（park 先行＝従来）/ `FNX_L2_DEMOTE_ALLOW_FILE=0` で両レーン閉鎖 |
 | `FNX_L2_SEAT_FILL` | 1（零ブート時） | `promote(mode="empty")` や arena tail が残す「誰のもでもない席」の自動充填（§9.3） | `0` |
 | `FNX_L2_BANK_SEAT_FILL_ROWS` / `_MIB` | 8 / 256 | 1 回の充填の上限（rows / MiB。64 / 2048 まで） | `0` |
+| `FNX_L3_COW_MIB` | **0（無効）** | L3 CoW 改訂行の pinned ceiling（MiB）。0 は確保 0 B・旧挙動完全一致・HTTP ドアも閉じる（§10.1）。`auto` は意味を持たせず `prod_8010_ctl.sh` で rc=66 | 数値で開く（`0` に戻して即撤退）。`classic` では `CLASSIC_STRIP` で env ごと消える |
 | `STRATA_TP_CPU_PCT` / `STRATA_TP_MEM_SWAP_MAX` | `auto` / `auto` | CPU 割合（32 論理 2 枚で 75%）/ swap 上限（56 GiB 枠で 28 GiB） | 数値 |
 
 ## 4. 検証基盤（GPU 起動なしで確定まで行く）
 
 | ゲート | 中味 | 実行 |
 |---|---|---|
-| **Gate S-v2** | `engine/src/split/tools/lifecycle_sim_test.cpp` の **15 phase**（起動計画→実プール容量 / 未充填ウォーム / `FillArena` リング / 長文 / 短文 108・400 行切断 / `classic` 退行 / G1 切断量 / G2 空プール→種蒔き→Decode 50 窓 / G2 高競合 TSan / **G2-long（tier 側の 6,144 rows 種蒔き）** / G3 4 環境校正 / G4 8・12・16・24 GiB reserve ＋ **M3b の 2 段契約**（5070 実測 481 MiB を予約で覆う）＋ **M3b-2 の `hc read` 起動再現**（chunk 0.163 GiB 予約内・床の上 0.230 GiB・doomed ask 0）/ G4 実 picks スケール + **Phase O1 の 2 phase**（§9.1 のレーン順序と契約内バンク、§9.3 の `clean drop` → `promote(mode="empty")` → 無主席の収束と lease 拒否）を plain + **ASan&UBSan x3** + **TSan x3** | `bash logs/tmp/s8z_gen_m3c_gates.sh`（M3c の runner。M3b-2 は `logs/tmp/s8z_gen_m3_resfix2_gates.sh`、M3 確定は `logs/tmp/s8z_gen_m3_final_gates.sh`、**Phase O1 は `logs/tmp/s8z_o1_gates.sh`**） |
+| **Gate S-v2** | `engine/src/split/tools/lifecycle_sim_test.cpp` の **17 phase**（起動計画→実プール容量 / 未充填ウォーム / `FillArena` リング / 長文 / 短文 108・400 行切断 / `classic` 退行 / G1 切断量 / G2 空プール→種蒔き→Decode 50 窓 / G2 高競合 TSan / **G2-long（tier 側の 6,144 rows 種蒔き）** / G3 4 環境校正 / G4 8・12・16・24 GiB reserve ＋ **M3b の 2 段契約**（5070 実測 481 MiB を予約で覆う）＋ **M3b-2 の `hc read` 起動再現**（chunk 0.163 GiB 予約内・床の上 0.230 GiB・doomed ask 0）/ G4 実 picks スケール + **Phase O1 の 2 phase**（§9.1 のレーン順序と契約内バンク、§9.3 の `clean drop` → `promote(mode="empty")` → 無主席の収束と lease 拒否）＋ **Phase O2 の 2 phase**（§10.6 の CoW オーバーレイ＝既定 OFF は旧挙動ビット同一 / lease 中は境界閉鎖 / `fill_row`・`fill_row_split` で全階層が改訂を答える / manifest の嘘・型不一致・torn payload 拒否 / revert で原本復帰 0 リーク、および §10.2 の pinned ceiling の plan 計上を 4 環境）を plain + **ASan&UBSan x3** + **TSan x3** ＋ **新規 unit `l3_cow_test`**（§10.6 の量子化往復。`engine/src/quant/act_ref.cpp` を `-ffp-contract=off` で link し、LeakSanitizer まで Gate S の通過条件に数える）を plain + **ASan&UBSan x3** + **TSan x3** | `bash logs/tmp/s8z_gen_m3c_gates.sh`（M3c の runner。M3b-2 は `logs/tmp/s8z_gen_m3_resfix2_gates.sh`、M3 確定は `logs/tmp/s8z_gen_m3_final_gates.sh`、**Phase O1 は `logs/tmp/s8z_o1_gates.sh`**、**Phase O2 は `bash logs/tmp/s8z_o2_gateS.sh`**（run 1 本ごとの `build_rc` / `run_rc` と `ERROR: LeakSanitizer` を verdict へ条件化した版）） |
 | **3 層直結契約** | `prod_8010_ctl.sh --dry-run` の PLAN → **実体 `out/run_strata_tp.sh`** の `auto` 解決 → `lifecycle_sim_test --check-env`（C++ 実パーサ）を 1 気通貫で 6 ケース | `CUDA_VISIBLE_DEVICES="" python -m unittest tools.test_three_layer_contract` |
-| **Gate A** | C++ 単体 56 件（唯一の赤は既知の GPU 必須 `card_check_test`）・ASan 17 unit x3・TSan 4 unit x3・ビルド診断 0 | 上記 runner の Gate A 部 |
-| **Gate B（本則）** | stage 増分ビルド（`nice -n 19 ninja -j 2 -C build_sm75 strata-split-2`）後、**リンク後**バイナリの resource 表 7,533 行 = baseline `logs/tmp/s3i_res.txt` と**差分 0 行**・シンボル 3,542 不変・SASS md5 差分 0 行 | `bash logs/tmp/s8z_gen_m3c_build.sh` → `bash logs/tmp/s8z_gen_m3c_gateB.sh`（M3c の runner。ビルド中の 8010 を止めないよう nice / j 2 固定）。Phase O1 は `bash logs/tmp/s8z_o1_build.sh` → `bash logs/tmp/s8z_o1_gateB.sh` |
+| **Gate A** | C++ 単体 57 件（`l3_cow_test` を加えた `engine/src/split/CMakeLists.txt:254` の名簿。唯一の赤は既知の GPU 必須 `card_check_test`）・ASan 18 unit x3・TSan 5 unit x3・ビルド診断 0 | Phase O2 は `bash logs/tmp/s8z_o2_gateA.sh`（他は上記 runner） |
+| **Gate B（本則）** | stage 増分ビルド（`nice -n 19 ninja -j 2 -C build_sm75 strata-split-2`）後、**リンク後**バイナリの resource 表 7,533 行 = baseline `logs/tmp/s3i_res.txt` と**差分 0 行**・シンボル 3,542 不変・SASS md5 差分 0 行 | `bash logs/tmp/s8z_gen_m3c_build.sh` → `bash logs/tmp/s8z_gen_m3c_gateB.sh`（M3c の runner。ビルド中の 8010 を止めないよう nice / j 2 固定）。Phase O1 は `bash logs/tmp/s8z_o1_build.sh` → `bash logs/tmp/s8z_o1_gateB.sh`、**Phase O2 は `bash logs/tmp/s8z_o2_build.sh` → `bash logs/tmp/s8z_o2_gateB.sh`** |
 
-最新の通過記録（M3c・本コミット）: `logs/tmp/s8z_gen_m3c_gateS.txt`（`GATE_S=PASS`・13 / 13 phase・ASan&UBSan x3 = 0 行・
+最新の通過記録（**Phase O2・本コミット**）: `logs/tmp/s8z_o2_gateS.txt`（`GATE_S=PASS`・**17 / 17 phase**・
+新規 unit `l3_cow_test` の OFF / ON 両子プロセス ok・**ASan&UBSan x3 = 0 行（LeakSanitizer 込）**・**TSan x3 = 0 行**・
+3 層契約 6 / 6。verdict は plain / ASan x3 / TSan x3 ×（`lifecycle_sim_test` + `l3_cow_test`）の 20 本それぞれで
+`build_rc=0` かつ `run_rc=0` かつ `bad_lines=0` まで数える）、`logs/tmp/s8z_o2_gateA.txt`（C++ 57 件 56 pass・
+唯一の赤は GPU 必須の `card_check_test`・`build_diag_total=0`・ASan 18 unit x3 clean・TSan 5 unit x3 clean。
+`l3_cow_test` は `build=0 run=0 :: L3COW_TEST children=2 failed=0`）、`logs/tmp/s8z_o2_build.log`
+（`BUILD_RC=0`・6 ターゲットの増分・`warning:` / `error:` 0 行。nvcc の `#177-D` は `model.cpp(801)` の
+`expert_rows` 未参照 1 件だけで、これは `HEAD:engine/src/split/src/model.cpp:800` からの既存）と
+`logs/tmp/s8z_o2_gateB.txt`（`GATE_B=PASS`・resource 表 7,533 行 0 差分・シンボル 3,542 不変・追加 0・
+SASS md5 `c900ea9d9ceede5adeee41a814250396`（14,410,335 行）差分 0 行・stage `91bec11109cec7b02d9b9dcc45bd2594`・
+出荷 `443db65350dbde071a851c9350f419be` 不変）、`logs/tmp/s8z_o2_py.txt`（Python **13 群 395 / 395 pass**。
+新規 `serve.test_l3_cow_api` 30 件を含む）、および markdown を最後に書き直した**あと**の整合再確認
+`logs/tmp/s8z_o2_docs_recheck.txt`（docs が読まれる 4 群 `test_check_links` / `test_settings_register` /
+`test_capability_table` / `test_bench_results_index` ＋ 3 層契約 ＋ `serve.test_l2_fold_hot_reload` ＋
+`serve.test_l3_cow_api` の全件 OK）。
+その一歩前（M3c・PR #28 で `main` へ）: `logs/tmp/s8z_gen_m3c_gateS.txt`（`GATE_S=PASS`・13 / 13 phase・ASan&UBSan x3 = 0 行・
 TSan x3 = 0 行・3 層契約 6 / 6。phase 12 の `hc-read replay` 6 行は実機値と一致したうえで、**2 段契約の領収書をラベルごとに
 実値へ突合**して `one prompt chunk 0.16 GiB, runtime margin 0.23 GiB ... take 9.09 of the 9.76 GiB envelope and
 1.50 GiB is still free`（§2.4.1 M3c）を通過条件にしている）、
@@ -400,6 +419,7 @@ SASS md5 `c900ea9d9ceede5adeee41a814250396`（14,410,335 行）差分 0 行・st
 | M3b-2（本節） | 2027-01-01 | 実機 grow 起動失敗（`prefill: hc read: out of memory`）の根治: `chunk_bytes()` を新設して **1 prompt chunk を予約内**へ（`l2_defer.hpp:162` / `demand()` **:205**）、`widen_room_bytes()`（**:185**）で slot 拡張を「新旧合計」で測定、tolerated ask 全面の last-error 流し（`l2_pf.cu` 11 箇所・`pf_hc_read()` 冒頭）、Gate S phase 12 へ `g4_the_boot_that_died_at_hc_read()` を常設。stage `c4aece7d229db2be221e95c400b3b883` |
 | M3c（本節） | 2027-01-01 | `l2_defer.hpp::line()` の引数 1 枠シフト訂正（`gib_of(d.rows_b)` を `one prompt chunk` の真下・8 枠目へ）。Gate S phase 12 へ **ラベルの真下の数値を実値と突合する**回帰（`printed_as()`）と固定バッファ非切断の assert を常設。§2.4.1 / §6 / §7-3 を `c4aece7d` の実機確認（`settled 1.77 GiB`・5070 free 1,778 MiB・arena 6.88 GiB / 3,476 experts・68.5〜89.4 tok/s・`answered zero` 0 件）で完了状態へ更新。stage `4a37856c91c3dc789682304c18693ab1` |
 | Phase O1（本節 §9） | 2027-01-01 | `zeroboot` × `FNX_L2_BANK_MIB=128` の `clean drop` を確立: `clean_lane_first()` / `lane_probe_order()` を `l2_bank_pick.hpp:473` / `:488` へ（`l2_banks.cu:1871-1872` が従う）、`reserve()` の丸めを `bank_logical_bytes()`（`:452`、**切り捨て**＝2 段契約の床を割らない）へ。`promote(mode="empty")` / arena tail / stale 記録が残す「誰のもでもない席」を `l2_banks.cu:2613 fill_seats()` が埋める（供給は `l3_pool::peek()` → `file_or_bank_into()` の順で二重読込 0、席は `plan_seat_fill()`）。接続 4 点 = `l2_offload.cu:4126`（turn 境界・swap より前）/ `:2228`（2Q）/ `:4888`（re-lay 末尾）/ `:5108`（idle refill）、trade ゲート `:2251`。ノブ 4 つ（`FNX_L2_BANK_CLEAN_FIRST` / `FNX_L2_SEAT_FILL` / `FNX_L2_BANK_SEAT_FILL_ROWS` / `_MIB`、既定は `fnx::zero_boot()`）を `CLASSIC_STRIP` へ。Gate S を 15 phase 化（§9.4）、`l2_bank_pick_test` へ exact offsets 回帰、3 層契約 Case 1/2/3 へ 2 キー。stage `6634cdbfaf9d03e5b5640f87492835a8`（Gate B 本則 0 行差分・シンボル 3,542 不変） |
+| Phase O2（本節 §10） | 2027-01-02 | **L3 CoW 改訂オーバーレイ**（新規 `l3_cow.hpp` 814 行 / `l3_cow_pack.hpp` 438 行 / `tools/l3_cow_pack_main.cpp` 312 行）: 固定 pinned ceiling `FNX_L3_COW_MIB`（既定 **0**＝確保 0 B・旧挙動完全一致・HTTP ドアも閉じる。`engine.cu:1471-1481` が `cudaHostAlloc` アロケータを bind、未 bind は install 拒否）、geometry へ card/layer を載せ `expert_fill.hpp:243`（`fill_row` `:262` / `fill_row_split` `:301`）で**全階層が同じ改訂バイトを答える**（bind 点 = `model.cpp:1039` / `l2_banks.cu:359`）、`fnx::mem::note_cow_reserve()`（`tp_opt.hpp:833`）が **ceiling − 立っている byte**だけを plan へ計上（本機 56 GiB 枠で `l3_cap 4,875 → 4,300 MiB/card`）、書込は Quiet 4 条件（`l2_naturalize.hpp:602-617`、`lease_zero` 含む）の静止窓だけ（`Engine::l3_cow` = `engine.cu:2919` がカード同期→may_write）、ドア 2 つ（`sfnx.cpp:1599` の `L3COW`／`server.py:10642` の `POST /v1/l3/cow`。400＝ドア無し・409＝今じゃない・503＝ceiling 不足、`status` は FIFO を取らない poll）、ネイティブ量子化パッカー（bake = F32 / Q8_0 / Q4_0 / IQ4_NL / Q2_0、Q8_0・Q4_0 は `engine/src/quant/act_ref.cpp` と**バイト一致**、往復実測は実デコーダで 0.5408 / 0.6038 / 11.997 / 0.5000 `|d|`＝いずれも理論上限内、其余の既知型は byte-exact pass-through）。Gate S を **17 phase** 化し新規 unit `l3_cow_test` を plain / ASan x3 / TSan x3 へ組込む。**ASan の LeakSanitizer が実バグを 1 件捕まえた**: 再ベイクで incumbent の pinned frame は返るが `Row`（128 B）が残り、同一席を n 回焼き直すと n 件泄漏 → `l3_cow.hpp:452` で `delete old;`。同時にゲート判定の穴（`ERROR: LeakSanitizer` 不問・`run_rc` 非チェック）を潰した。stage `91bec11109cec7b02d9b9dcc45bd2594`（Gate B 本則 0 行差分・シンボル 3,542 不変・出荷 `443db65350dbde071a851c9350f419be` 不変）。**本番 8010 は引き続き M3c の `4a37856c…` で稼働中**（O2 は未反映・`L3_COW_MIB` 既定 0） |
 
 ## 9. Phase O1（オンライン蒸留 1 段目: `zeroboot` × `128 MiB bank` の `clean drop` と非 `park` 空席リフィル）
 
@@ -435,9 +455,10 @@ Stage 2（発火 → 128 MiB L2 バンク押出し → ネイティブ量子化�
 - **ギャップ**: `l2_banks.cu` の `refill_parked()`（改造前 :2460）は **park 行だけ**を戻す。clean drop →
   `promote(mode="empty")` で返った空席、`drop_stale()` で記録が死んだスパン、そして初回充填の cursor が_walk った
   後 tail には**主体が無かった**。点方針の trade は victim を要求するので、より冷たい行を追い出さない限り空席は
-  開いたまま。`seats_free()`（`l2_banks.cu:682` / `publish_park()`）は park 由来だけを数えるため、fill の gate に
-  使ってはいけない（tail は 0 と答える）。
-- **実装**: `l2_banks.cu:2613 fill_seats()`。
+  開いたまま。`seats_free()`（`l2_banks.cu:1139`、数えるのは `publish_park()`（`:760`）が載せた park 由来だけ）は
+  park 由来だけを数えるため、fill の gate に使ってはいけない（tail は 0 と答える）。
+- **実装**: `l2_banks.cu:2640 fill_seats()`（Phase O1 時点の `:2613` から、O2 が同じファイルへ 27 行足した分ずれた。
+  §8 の O1 行に古い `:2613` が残るのはその時点の記録なのでそのまま）。
   - 席の選定は純関数 — `l2_bank_pick.hpp:571 seat_census()`（`free_seats()` の edge 閉じ）と
     `:602 plan_seat_fill()`（heat 降順・最小有席優先・seated span と park 中スパンを除外・`heat == 0` は
     「not wanted」、rows と bytes 両方 cap）。
@@ -485,3 +506,151 @@ Stage 2（発火 → 128 MiB L2 バンク押出し → ネイティブ量子化�
      `banks_lease_held()` の二重。`nat::may_write()`（`l2_naturalize.hpp:608`）の 4 条件のうち
      stream sync / graph inflight は未参照席では不要と判断して要求していない。**「既に常駐中の席の上書き」へ
      広げるなら** `Quiet` の 4 条件を要求すること。
+
+## 10. Phase O2（オンライン蒸留 2 段目: L3 CoW 改訂オーバーレイと L3→L2→L1 貫通供給）
+
+Stage 2 の「後から生まれた重みを載せる」段。原本 GGUF / `.bank128` は 1 バイトも書き換えず、特定
+`(card, layer, expert)` の **TP=2 でスライス済みのネイティブ量子化バイト列**を 1 枚の pinned テーブルへ受けて、
+L3 / L2 / L1 の全部にそこから答えさせる。`xmoe_rw` 接続・Illustrious / DeepSeek 読込（Phase O3-A / O3-B）は
+本節の対象外。**既定は `FNX_L3_COW_MIB=0`（無効）のままで、実機未検証** — 8010 はこのコミットでもドアが閉いている。
+
+### 10.1 ノブと記憶域（なぜ page-locked でなければならないか）
+
+- `FNX_L3_COW_MIB`（`engine/src/split/src/l3_cow.hpp:63-91`）: このテーブルの ceiling を MiB で。**未設定 / 0 =
+  無効**（`on()` は `mib() > 0`）。`parse_mib` は厳格で、`auto` も typo も 0 に倒して `bad` を 1 回だけ log へ出す
+  （`status` に出る ceiling と違う値で走ることを嫌うため）。上限は `kCowMibCeiling = 65,536 MiB`。
+  1 プロセス 1 読み（`mib()` の function-local static）— 起動後に ceiling が動くと立っている行が意味の無い数を
+  指すためで、`zero_boot()` とまったく同じ理由。
+- **なぜ pinned か**: 第 1 階層への昇格は page-locked host pair を DMA 元に取る。`src/moe.cuh:112` は
+  `ec.host_gu[g] / ec.host_dn[g]` が無い席を昇格候補から落とす（`k_cache_copy` = `kernels.cu:1822` が読む元）。
+  だから CoW の記憶域は 1 本の allocator フック（`l3_cow.hpp:234-246`）越しで、engine は
+  `cudaHostAlloc(portable|mapped)` を bind（`engine.cu:1471-1480`）、卓上テストは heap を bind する。
+  **allocator が bind されていない run は install を拒否**（`l3_cow.hpp:362`
+  `nothing has bound a storage for revised rows`）で、pageable を静かに渡さない。
+
+### 10.2 `fnx::mem::plan()` への計上（56 GiB 枠と Swap 保護を壊さない）
+
+- 数はテーブル側が持つ。`Table::headroom_gib()`（`l3_cow.hpp:538` / 実装 `:544`）= ceiling − 立っている byte。
+  plan へ渡るのは **その未使用分だけ**（`fnx::mem::note_cow_reserve`、`engine/src/tpopt/tp_opt.hpp:825-839`）。
+  立っている byte はすでにこのプロセスの `VmLck`、つまり `self_nonreclaimable_bytes()` の内側なので ceiling 全体を
+  足すと同じ枠を 2 度課金になり、逆に 0 だと 1 時間後に CoW が lock する分を cold pool が使い果たす。
+- 起動の計上は **static init**（`l3_cow.hpp` 末尾の `CowBootNote`）。`fnx::mem::boot_plan()` は最初の要求で memo を
+  決める（`src/model.cpp:2401`）が、テーブルの arm はその後（`engine.cu:1481`）。arm と同時に note した数は
+  「誰も読まない数」になって、プールが CoW の分の部屋を握ったまま出る。OFF は 0.0 を note するので
+  `fnx: plan:` の 1 行は従来と 1 バイトも変わらない。
+- plan 側の順序: `PlanEnv.cow_gib`（`tp_opt.hpp:469`）→ `Plan.cow`（`:486`）→ 卓とプールが bid する前に引く
+  （`:556` / `:568`）→ `need = mlock + l3 + anon + cow`（`:586`）→ `plan_line` は ` cow <gib>` を **0 でないときだけ**
+  印字（`:607`）。
+- 実測（`lifecycle_sim_test --check-env`、本機 56 GiB cap・PLE・2 card・`S8Z_SIM_*` で枠を固定）:
+  `cow 0` で `l3_cap 4,875 MiB/card`（total 9,750）・`need 38.90 GiB` → `FNX_L3_COW_MIB=4096` で
+  `l3_cap 4,300 MiB/card`（total 8,600）・`cow_gib 4.0000`・`need 41.78 GiB`・`plan_ok=1`。
+  Gate S phase 17 は 4 環境（56 / 128 / 32 / 64 GiB）で `left` の動きが promise 以下であること、
+  promise の下でも `cold_pool_sizing` が 1 行を座らせること、`plan_line` が ` cow 4.00 ` を言うことまで assert する。
+
+### 10.3 供給は 1 本（`expert_fill`）— 全階層が自動的に追随する
+
+- 登録時だけ厳格検証、読むときは検証しない。published な不変行を atomic で読む（`Table::look` = `l3_cow.hpp:328`、
+  読取フック `cow_look` = `:752`、handle = `:766`）。`Facts`（`:99`）はそのカードのその行の
+  `gu_e_stride` / `down_e_stride` / `dn_off` / `slot_bytes` / 量子化型 / card 数。`facts_sane()`（`:109`）と
+  `agree()`（`:123`）が 1 バイトでも違うと拒否し、**テーブルの状態は動かない**（`refused` 計数だけが増える）。
+- 供給点は `expert_fill` に集約した。`fill_row_from_cow`（`src/expert_fill.hpp:243`）を `fill_row`（呼び出し `:262`）と
+  `fill_row_split`（`:301`）の先頭で問う。geometry への bind は 2 箇所 — `src/model.cpp:1039`（cold pool /
+  host expert の geometry 生成点）と `src/l2_banks.cu:359`（arena 側の file geometry）。OFF では `bind()`
+  （`l3_cow.hpp:773`）が geometry に触れない。これで次の 4 本が**同じ改訂バイト**を答える（呼び出し側は無変更）:
+  `l3_pool` の行生成、`l2_banks::fill_seats()` / `file_or_bank_into()`、`prefill.cu:2135` / `:2348` の cold 行切断、
+  `engine.cu:262` の host expert 読み（= `cpu_host_gu/dn` の元）。
+- manifest + blob の 2 ファイルは 1 変更として原子適用。magic `# strata l3 cow manifest v1`（`l3_cow.hpp:145`）、
+  `parse_manifest`（`:161`）、`apply_manifest`（全行 stage してから publish、途中失敗は unstage して状態不変）、
+  `load_and_apply`（`:720`）。行ごとの checksum・長さ・量子化型・ceiling 超過・manifest と blob の長さ不一致・
+  同一 seat の二重指定、いずれも拒否で「マニフェストが言う席」まで名指しする。
+
+### 10.4 静止窓（Quiet 4 条件）と L1 / L2 の既駐席
+
+- 書込は `src/l2_naturalize.hpp:602-621` の 4 条件（カード stream 同期 / graph 非 in-flight / **lease_zero** /
+  decode worker idle）が揃った窓だけ。`engine.cu:2936-2942` が全カードを `cudaDeviceSynchronize()` してから
+  `nat::may_write()` を問う。Phase O1 の seat fill は「どの pick map からも未参照の席」だけなので 2 条件を要求しなかった
+  （§9.4 申し送り 3）。**既駐席を上書きする O2 は 4 条件を要求する**。`demote` 中（lease > 0）は CoW の
+  install / revert も含めて全書込が fail-closed で、`promote(mode="empty")` の復帰後に走る。
+- 席の実体（`cow_move_pairs`、`engine.cu:2813`）:
+  1. `Model` の `cpu_host_gu/dn`（host 側 pair）とカードへ publish 済みの `ec.host_gu/dn` を CoW の pinned block へ
+     差し替える（revert は行が憶えていた `was_gu/was_dn` へ）。これで**未駐席は既存の `k_dmz_commit` 経路のまま**
+     第 1 階層へ昇格できる。
+  2. park が host block を所有している席は奪わない（`l2_banks.cu:2067-2080` が save / restore する所有権）。
+     その場合は「publish 済みの pair だけ動いた」と `note` に書いて隠さない。
+  3. すでに第 1 階層スロットへ載っている席は `cudaMemcpy` で写し替える。arena 側は `l2_banks::seat_ptr()`
+     （`l2_banks.cu:1149`、**BanksLease → table mutex** の順）で席を取り、`fill_seats()` と同じ H2D 経路 only
+     （`l2_banks.cu:167-190` は device-only access なので host memcpy は fault）。
+  4. revert 先が null（改訂前がファイルのみに由来）なら模型自身のファイルから読む（`cow_row_from_file`、
+     `engine.cu:2755`）。その長さが改訂と違うなら席を書かずに言う。
+
+### 10.5 ドア 2 つ（エンジン REPL と HTTP）とネイティブ量子化パッカー
+
+- エンジン: `Engine::l3_cow(action, manifest, blob, row, out)`（`engine.cu:2919`）。`status` は何も動かさない帳簿
+  （`ceiling_mib` / `pinned_mib` / `rows` / `installs` / `reverts` / `refused` / `gen` / `unclaimed_gib` / `storage`）。
+  REPL は `L3COW action=…`（`engine/src/split/tools/sfnx.cpp:1599`）。INFO の `l3_cow=1 mib=` は ceiling が 0 より
+  大きいときだけ出る（`:1851`）= 「この run にドアがある」ことを front end が推測でなく読める証拠。
+  制御行の値は 1 語でなければならないので `storage` は `page_locked` / `heap` / `none_bound`
+  （`cow_storage_word`、`engine.cu:2788`。ログの人間表記 `page-locked (cudaHostAlloc)` は不変）。
+- HTTP: `POST /v1/l3/cow`（`terminal/serve/server.py` の fold / tap と同一ブロックの直列化に乗る）。
+  shim は `_l4_cmd("L3COW …", word="L3COW")` で side queue（`COW_ANSWER_PREFIXES = ("L3COW ", "ERR L3COW:")`）。
+  3 種類を区別して返す: `l3_cow` の INFO word が無い（ceiling 0 = ドア自体が無い）→ **400**、
+  `why=not a quiet boundary: …`（lease 中など「今じゃない」）→ **409 model_busy**、ceiling 不足など engine が答えて
+  拒否 → **503 + 帳簿**。**`status` は poll（FIFO を取らない）**、install / revert / revert_all は exchange
+  （FIFO を取るので要求中は 409）。`note=`（`engine.cu:2988` の 1 文）は prose なので
+  `_l2_parse(line, "L3COW ", free=("why","note"))` で 1 フィールドとして読む
+  （`_l4_cmd` / `_l2_parse` の既定は `("why",)` のまま = 他の制御行は 1 バイトも読む範囲が変わらない）。
+- ネイティブ量子化パッカー（`src/l3_cow_pack.hpp`、CLI `split_l3_cow_pack` =
+  `engine/src/split/CMakeLists.txt:279`、実体 `tools/l3_cow_pack_main.cpp`）: FP32 の `(gate, up, down)` から
+  **カード別（TP=2）スライス済みのネイティブ量子化バイト列 + manifest** を作る。型表は `:83-103`、
+  bake は `bake_span`（`:206`）、行の切断は `pack_row`（`:343`）、2 ファイル化は `make_blob`（`:411`）/
+  `manifest_rows`（`:423`）。
+  **bake 対応型** = `F32(0)` / `Q8_0(8)` / `Q4_0(2)` / `IQ4_NL(20)` / `Q2_0(42)`。`Q8_0` / `Q4_0` はエンジン本体の
+  参照エンコーダ（`engine/src/quant/act_ref.cpp`）と同じ関数を通すので**バイト一致**。それ以外の既知型は
+  `native=true` の **byte-exact pass-through**（蒸留済みの生バイトを運ぶだけで、再量子化しない）。
+
+### 10.6 検証と Phase O3-A への申し送り
+
+- **Gate S phase 16 / 17**（`engine/src/split/tools/lifecycle_sim_test.cpp:2583` / `:2473`、17 phase 化）。
+  `mib()` は 1 プロセス 1 読みなので、OFF 半はそのまま走り、ON 半は `/proc/self/exe` を
+  `S8Z_COW_CHILD=1 FNX_L3_COW_MIB=4096` で再 exec して走る（`:2589`）。
+  phase 16 = 既定 OFF では bind 拒否・`fill_row` / `fill_row_split` がファイルバイト厳密・`boot_plan_env().cow_gib`
+  が 0・`plan_line` に ` cow ` が無い・install 拒否がノブ名を言う・0 件の revert_all を拒否、ON では install →
+  全階層が改訂を答える → revert で原本復帰（アロケータの live block / live byte ともに 0）。
+  phase 17 = 4 環境の plan 計上 + `--check-env` シーム + allocator 未 bind 拒否 + 1 行の install / revert の byte 収支。
+- **`engine/src/split/tools/l3_cow_test.cpp`**（新規 unit。`CMakeLists.txt:254` で登録し `:273-276` で
+  `engine/src/quant/act_ref.cpp` を link — `${_sp}/../../quant` は実在しない旧パスで、`l3_cow_test` を通らない
+  原因になっていた）: OFF / ON の両ケース、形状・型・checksum・予算・manifest の嘘・同一 seat 二重指定の全拒否、
+  install の原子性、revert / revert_all のリーク 0、ceiling の境界（1 行着地 → 同席 re-bake は無料 → 2 席目は拒否）、
+  そして §10.5 の量子化往復。
+  **ASan が実際に見つけた 1 件**（本ターンの Gate S 1 走目、`logs/work.log` 2027-01-02 01:50）: `Table::publish()` は
+  再ベイクで incumbent を退けるとき pinned block を free するが incumbent の `Row`（128 B）を delete しておらず、
+  同一席を n 回焼き直すと n 件泄漏した（LeakSanitizer の `Direct leak of 128 byte(s)` = `l3_cow.hpp:386` の `new Row()`）。
+  `revert()` / `revert_all()` は同じ静止窓で即 delete しているので publish も追随（**`l3_cow.hpp:452` の `delete old;`**）。
+  判定側の穴も塞いだ: Gate S / Gate A の sanitizer pattern へ `ERROR: LeakSanitizer` と `detected memory leaks` を足し、
+  Gate S verdict へ「plain・ASan x3・TSan x3 の 20 本すべてで `build_rc=0` かつ `run_rc=0` かつ `bad_lines=0`」を
+  条件化（1 走目は leak で `run_rc=1` が出ていたのに grep 対象外のため PASS と表示されていた）。
+  **往復実測**（エンジン実体のデコーダ `engine/include/strata/artifact/dequant.hpp` で復号。`|d|` = その型の
+  block 単位 `d` の倍数、カッコ内はテストが置く理論上限）:
+  `F32` 0（0.0000）/ `Q8_0` 0.5408（0.6 = 0.5·(1+127·2⁻¹¹)）/ `Q4_0` 0.6038（1.0。負の極値で正側が 0.875·amax へ
+  クランプされる窓があるため）/ `IQ4_NL` 11.997（12.5）/ `Q2_0` 0.5000（0.55）。`Q8_0` / `Q4_0` の出力は
+  `strata::quant::quantize_q8_0_ref` / `quantize_q4_0_ref` と**バイト一致**、`native=true` の pass-through は
+  bake 結果とバイト一致。
+- **Python**: 新規 `terminal/serve/test_l3_cow_api.py`（制御行の形・`note` の prose・OFF 契約・lease 中 409・
+  poll と exchange の区別・body 検査・`GET /v1/l2/status` の 18 keys が不変であること）、
+  `tools/test_prod_8010_routes.py` へ運営者名契約の検査 1 本（既定は非載 / `4096` は通過 / `0` は宣言として通る /
+  `auto`・小数・`-1`・`65537` は rc=66 / classic では `-u FNX_L3_COW_MIB`）、**3 層直結契約** Case 1 / 2 / 3 へ
+  `l3_cow_mib` と `cow_gib` と `fnx: plan:` の ` cow ` 印字を追加（Case 2 は `L3_COW_MIB=4096` を名前として渡す）。
+- **申し送り（Phase O3-A）**:
+  1. 母艦 Qwen3.8 の routed expert の実測型（稼働 GGUF ヘッダ read-only 解析・`logs/work.log:4308-4312`）は
+     gu 側が `IQ3_XXS` 18 層 / `IQ3_S` 21 層 / `IQ2_S` 22 層 / `IQ4_XS` 1 層、down 側が `IQ4_NL` 主体・少数層が
+     `Q2_0`（loader が `gguf.cpp:151` / `:177` で再配線）。**down 側は bake 集合に入っている**（`IQ4_NL` / `Q2_0`）が、
+     **gu 側の super-codebook 4 型はエンコーダ未実装**で pass-through のみ。grid そのものは
+     `engine/third_party/strata-ggml/ggml/src/ggml-common.h:524 ksigns64` / `:758 iq2s_grid` / `:1017 iq3xxs_grid` /
+     `:1052 iq3s_grid` に在るので、O3-A で「視覚フォークの FP32 を母艦の gu 型へ焼く」ならこの 4 型のエンコーダが
+     新しい仕事になる（焼けないなら pass-through で「母艦と同じ型・同じ長さのバイト列」を外部で用意する契約になる）。
+  2. install の単位は manifest に並んだ `(card, layer, expert)` の集合 1 変更 = 1 静止窓で、窓はエンジン側が取る
+     （`engine.cu:2936`）。外部プロセスは `POST /v1/l3/cow` しか使わないこと（REPL に直接書かない）。
+  3. 載る行数は `configure(NL, NCARD, NEXP)` の layout 内だけ（`l3_cow.hpp:299`）。O3-B の「別モデルの行を射影圧縮して
+     載せる」は geometry が母艦と一致すれば载り、一致しなければ `agree()` が拒否する — 射影はパッカーの前段の仕事。
+  4. 既定 0 のままなので、**本番で開く日には `L3_COW_MIB` の実値と 56 GiB 枠の実測**が要る。§10.2 の数値は
+     Gate S と `--check-env` の実測であって、稼働中の 8010 の実測ではない（このコミットでも 8010 は ceiling 0）。

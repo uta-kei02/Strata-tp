@@ -22,6 +22,7 @@
 #include "expert_fill.hpp"
 #include "gguf.hpp"
 #include "l2_bank_pick.hpp"
+#include "l3_cow.hpp"   // FNX_L3_COW_MIB: the arena row a revised expert answers, the same bytes the pool answers
 #include "l4_bank.hpp"   // FNX_L4_BANK_FILL: the arena rows a cut bank answers, one pread instead of a strided walk
 #include "l2_bank_class.hpp"
 #include "l2_dec.hpp"
@@ -352,6 +353,10 @@ FileGeo file_geo(const Model& m, int t, int l) {
     fg.rg.g_end = tg->data + tg->nbytes;
     fg.rg.u_end = tu->data + tu->nbytes;
     fg.rg.d_end = td->data + td->nbytes;
+    // Step 8z Phase O2: a registered revision answers this card's arena row too, and from the SAME bytes the cold pool
+    // answers -- fill_from_file() below calls expert_fill::fill_row(), which asks the overlay first. Off, bind() does
+    // not touch the geometry, and a seat is the file's seat exactly as it has always been.
+    fnx::cow::bind(fg.rg, t, l);
     return fg;
 }
 
@@ -1136,6 +1141,28 @@ long long seats_free() { return g().seats_free.load(std::memory_order_acquire); 
 // May a kernel or a copy engine touch [off, off+bytes) right now? Every bank it crosses has to be mapped. The banks
 // are equal-width and side by side (make_banks(), and the reserve() that rounds the arena down to whole banks), so
 // crossing them is two divisions. Off the tier - a wider span than the arena, or no banks - the answer is yes.
+// Where a seated row answers from, for a caller that has to REWRITE a seat rather than fill an empty one
+// (src/l3_cow.hpp: a revised expert whose row is already resident). The lease is asked first and the table's mutex
+// with try_lock, both exactly as fill_seats() does: inside a lease the bank table is being rewritten under
+// somebody's feet, and a crossing demote owns these seats until it ends. No lock is waited on, so a caller standing
+// on a quiet boundary can ask and can never invert the lease -> table order.
+bool seat_ptr(int i, size_t bytes, char*& dst) {
+    dst = nullptr;
+    G& s = g();
+    if (!s.on) return false;
+    if (l2::banks_lease_held()) return false;
+    std::unique_lock<std::mutex> lk(s.mu, std::try_to_lock);
+    if (!lk.owns_lock()) return false;
+    l2::Ctx& c = ctx_mutable();
+    if (!c.ok || c.arena == nullptr) return false;
+    if (i < 0 || (size_t) i >= c.at.size()) return false;
+    const long long o = c.at[(size_t) i];
+    if (o < 0) return false;
+    if (!bytes || !span_live((size_t) o, bytes)) return false;   // an unmapped bank is a fault waiting to be written
+    dst = c.arena + (size_t) o;
+    return true;
+}
+
 bool span_live(size_t off, size_t bytes) {
     G& s = g();
     const unsigned long long bb = s.bank_bytes_at.load(std::memory_order_acquire);

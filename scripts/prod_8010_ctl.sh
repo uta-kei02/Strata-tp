@@ -120,6 +120,16 @@
 #                                                       5070 で 481 MiB あった後続確保のうち名前の付いた部分以外を
 #                                                       この枠が受け持つ（logs/tmp/s8z_gen_m3_systest_report.md §6-2）。
 #                                                       auto / 0..8 の小数、それ以外 rc=66）
+#     L3_COW_MIB        -> FNX_L3_COW_MIB             （grow でも未設定 = 0 = 無効。Phase O2 の L3 CoW オーバーレイが
+#                                                       pinned へ置ける上限 MiB（src/l3_cow.hpp、上限 65,536 MiB）。
+#                                                       0 は「テーブルを作らない」で、確保 0 B・供給経路は原本 GGUF のまま
+#                                                       = 1 バイトも従来と変わらず、POST /v1/l3/cow は unavailable を返す。
+#                                                       数値は ceiling であって予約ではない（載せた行だけが used に数えられ、
+#                                                       fnx::mem::plan() は使った分だけを L3_CAP_MIB=auto から引く:
+#                                                       tp_opt.hpp::note_cow_reserve）。auto という一語は意味を持たせず、
+#                                                       0 / 0..65536 の整数以外は rc=66。実機 8010 ではまだ 0 のまま
+#                                                       （未検証）で、書き換わるのは quiet 窓 = l2_naturalize.hpp::may_write
+#                                                       が成立した静止点だけ）
 #   C++ 側は読めない値を黙って既定へ戻す（env_int）か例外でティアを閉じる（env_num）ので、数で無い値はここで rc=66 ではねる。
 #   終了コード: 0 ok / 1 起動・検診の失敗 / 60 ラッパが無い / 62 grow 配置が未検証 / 64 知らない引数・start でポートが已在る / 66 実測ノブ（ZB_SWAP_FLOOR_MIB など）が数値・範囲で無い
 set -euo pipefail
@@ -146,7 +156,7 @@ LOOP_LOG="${LOOP_LOG:-$STATE_DIR/grow_loop.log}"
 TOOLS="$REPO/tools"
 PY="${STRATA_TP_PYTHON:-/run/media/utamaru/SSD-PUTU3C/strata_env/venv/bin/python3}"
 
-GROW_BIN_MD5="${GROW_BIN_MD5:-6634cdbfaf9d03e5b5640f87492835a8}"  # logs/tmp/s8z_o1_gateB.txt（Step 8z Phase O1 の host 側だけ。SASS は 0 行差分）
+GROW_BIN_MD5="${GROW_BIN_MD5:-91bec11109cec7b02d9b9dcc45bd2594}"  # logs/tmp/s8z_o2_gateB.txt（Step 8z Phase O2 の host 側だけ。SASS は 0 行差分）
 GROW_SEATS="${GROW_SEATS:-24:370,40:449,27:311,44:402,3:78,15:494}" # logs/tmp/s8b18_loop/live/engine_online.log で実発火
 GROW_RANK="${GROW_RANK:-1}"
 # FNX_ZB_SWAP_FLOOR_MIB の C++ 既定は Step 2A-1 で「増分判定」になった（zero_boot.hpp:478-530 の parse_swap_gate:
@@ -193,6 +203,10 @@ GROW_KNOBS=(FNX_ZERO_BOOT FNX_ZERO_BOOT_HYDRATE FNX_ZERO_BOOT_HYDRATE_ROWS FNX_Z
             # なので grow 専用。運用者が shell へ置いたままフォールバックすると classic が「classic が知らない
             # ゼロブートの約束」で走るため、名前ごと消す（FNX_L2_BANK_MIB 自体は classic も読むので据え置き）。
             FNX_L2_BANK_CLEAN_FIRST FNX_L2_SEAT_FILL FNX_L2_BANK_SEAT_FILL_ROWS FNX_L2_BANK_SEAT_FILL_MIB
+            # Phase O2（オンライン蒸留 2 段目）: L3 CoW オーバーレイの pinned 上限。grow の専有名前なので
+            # switch classic と自動フォールバックの両方で必ず env -u される（classic は fnx::cow を読まない）。
+            # 既定 0 = 確保 0 B で、grow 側も既定を立てない = 未検証のまま実機へ出ない。
+            FNX_L3_COW_MIB
             STRATA_SOLVER_PYTHON CUDA_LAUNCH_BLOCKING)
 
 # classic へ渡さない物は GROW_KNOBS では足りない（2026-12-31 の Step 1 実測で、grow 起動の 11.5 s 失敗から自動
@@ -713,6 +727,15 @@ grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実
     if [ -z "${L2_DEFER_CONTRACT+x}" ]; then L2_DEFER_CONTRACT=1; defaulted+=(L2_DEFER_CONTRACT=1); fi
     bench_knob L2_DEFER_CONTRACT FNX_L2_DEFER_CONTRACT bit || true
     bench_knob L2_DEFER_MARGIN_GIB FNX_L2_DEFER_MARGIN_GIB numauto 0 8 || true
+    # ---------------------------------------------------------------- Step 8z Phase O2（L3 CoW オーバーレイ）
+    # FNX_L3_COW_MIB は pinned オーバーレイの ceiling で、既定は 0 = 無効（src/l3_cow.hpp::on() は mib > 0）。
+    # grow で既定を立てないのは実機未検証だからで、運用者が L3_COW_MIB=4096 と書いた瞬間だけ効く。0 は
+    # 「テーブル自体を作らない」なので供給経路（expert_fill.hpp の fill_row / model.cpp の cpu_host_gu・host_dn /
+    # l2_banks.cu の fill_seats）は原本 GGUF と同一バイトを返し続ける。Ceiling は予約ではなく上限: 載せた行だけが
+    # used に数えられ、その分だけを fnx::mem::plan() が L3_CAP_MIB=auto から差し引く（56 GiB 枠の自己非回収 RAM として
+    # tp_opt.hpp::note_cow_reserve が 1 行印字する）。auto は意味を持たせず、C++ 側 parse_mib と同じ形だけ通して
+    # 範囲外は rc=66。classic はこの節を通らず GROW_KNOBS が env -u するので 1 バイトも変わらない。
+    bench_knob L3_COW_MIB FNX_L3_COW_MIB int 0 65536 || true
     if [ ${#defaulted[@]} -gt 0 ]; then
         say "grow 既定（運用者の同名 env で上書き、明示的に空にすればエンジン既定へ戻る）: ${defaulted[*]}"
     fi

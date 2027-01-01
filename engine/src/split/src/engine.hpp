@@ -189,6 +189,12 @@ public:
     // out of the `.bank128` it lives in, write each card's slice into the seat that card gave, publish the two
     // address tables. Returns the organs whose bytes actually landed. Off, no file is read, no bank opened and no
     // CUDA call made, so a run without the switch keeps exactly the layout and the loop it always had.
+    // Step 8z Phase O2 (docs/step8z_generalized_tier_autotuning.md sec.10): the L3 copy-on-write door, from the
+    // engine's own REPL and from POST /v1/l3/cow. action is status | install | revert | revert_all; `manifest_path`
+    // and `blob_path` are the two files tools/split_l3_cow_pack writes, `row` is the `card:layer:expert` a single
+    // revert names. Returns 1 with the fields in `out`, or 0 with `why=` in it and the table exactly as it was.
+    int l3_cow(const std::string& action, const std::string& manifest_path, const std::string& blob_path,
+               const std::string& row, std::string& out);
     int naturalize_seats();
     // FNX_PF_DELTA_FOLD_SRC only. Reads the ledger of streamed rows that may travel as a base plus a difference,
     // once, before this process makes its first prompt pass. The warm 1100-token pass is the only pass a start-up
