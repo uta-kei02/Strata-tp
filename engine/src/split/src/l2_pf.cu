@@ -535,25 +535,12 @@ void free_all(S& s) {
 // One prompt chunk's tier-side buffers, sized the way alloc_rows() below sizes them: one place, so the number the
 // arena's envelope is cut against (l2_pf.hpp's deferred_rows_bytes, read by l2_offload.cu before the arena asks for
 // a byte) and the bytes that actually reach the card cannot drift apart. alloc_rows() checks its own running total
-// against this and says so if they ever disagree. The cards' addend landing place (s.l2_in, :575) is NOT here: it
-// lives on the tensor-parallel cards, and this reservation is about the tier.
-struct RowAsk {
-    size_t xin = 0, part = 0, gu = 0, h16 = 0, pairs = 0, small = 0, jobs = 0, vec = 0, tier_total = 0;
-};
-
-RowAsk row_ask(int ffs, int ring, int xring, int add_bytes, size_t rows) {
-    RowAsk a;
-    const size_t P = rows * (size_t) TOPK;
-    a.xin = std::max(rows * (size_t) N * sizeof(__half), rows * q8_1_bytes(N));
-    a.part = P * (size_t) N * sizeof(float);
-    a.gu = P * 2 * (size_t) ffs * sizeof(float);
-    a.h16 = P * (size_t) ffs * sizeof(__half);
-    a.pairs = P * (sizeof(int) + sizeof(float));   // a chunk's top-k indices and weights, one set per rows seat
-    a.small = (size_t) NEXP * sizeof(int) * 2 + sizeof(int);
-    a.jobs = (size_t) 2 * (((P / (size_t) PF_JOB) + (size_t) NEXP) * sizeof(BigJob));
-    a.vec = (size_t) ring * NCARD * rows * (size_t) N * (size_t) add_bytes;
-    a.tier_total = a.part + a.gu + a.h16 + (a.xin + a.pairs) * (size_t) xring + a.small + a.jobs + a.vec;
-    return a;
+// against this and says so if they ever disagree. The SHAPE lives in l2_defer.hpp's chunk_bytes() -- the same
+// function Gate S's phase 12 grades and the envelope is priced against, so no test re-derives it. The cards' addend
+// landing place (s.l2_in, :636) is NOT in it: it lives on the tensor-parallel cards, and this reservation is tier 2.
+size_t row_ask(int ffs, int ring, int xring, int add_bytes, size_t rows) {
+    return fnx::l2defer::chunk_bytes(rows, (size_t) TOPK, (size_t) N, (size_t) ffs, ring, xring, add_bytes,
+                                     (size_t) NEXP, NCARD, (size_t) PF_JOB, sizeof(BigJob), q8_1_bytes(N));
 }
 
 // The enforcement half of the two-tier contract (l2_defer.hpp): every ask made after the arena was cut has to leave
@@ -588,10 +575,15 @@ struct TierRoom {
 // growth loop that stops seeing a free card (logs/tmp/s8z_gen_m3_systest_report.md sec.6-2)
 bool alloc_rows(S& s, size_t rows) {
     const size_t P = rows * TOPK;
-    const RowAsk a = row_ask(s.ffs, s.ring, s.xring, s.add_bytes, rows);
+    const size_t priced = row_ask(s.ffs, s.ring, s.xring, s.add_bytes, rows);
     size_t got = 0;
     TierRoom room;
     room.start();
+    // A refusal the tier LIVES WITH must not stay in the CUDA runtime's last-error slot. alloc_rows() is a
+    // halve-and-retry loop: it is designed to be told no, and the run carries on with a smaller chunk. But the next
+    // cudaGetLastError() checkpoint in the process belongs to somebody else -- on the 2027-01-01 8010 boot it was
+    // prefill.cu:735 `ckc(cudaGetLastError(), "hc read")`, which signed a "prefill: hc read: out of memory" for a
+    // refusal made here (pf_hc_read() :687-:735 asks the card for no memory at all, so error 2 cannot be born there).
     auto try_alloc = [&](void** p, size_t n) {
         if (!room.take(n)) {
             *p = nullptr;
@@ -599,6 +591,7 @@ bool alloc_rows(S& s, size_t rows) {
         }
         if (cudaMalloc(p, n ? n : 1) != cudaSuccess) {
             *p = nullptr;
+            (void) cudaGetLastError();   // asked and answered: a chunk the card will not take is an answer, not an error
             return false;
         }
         got += n;
@@ -627,7 +620,10 @@ bool alloc_rows(S& s, size_t rows) {
     if (!all) return false;
     // the pair rows of an expert the tier does not run are read with a zero weight: zero them once, so 0 * stale is 0
     // and never whatever cudaMalloc left there (a NaN would reach the sum)
-    if (cudaMemsetAsync(s.part, 0, P * N * sizeof(float), s.s5) != cudaSuccess) return false;
+    if (cudaMemsetAsync(s.part, 0, P * N * sizeof(float), s.s5) != cudaSuccess) {
+        (void) cudaGetLastError();   // same: the chunk is going back to be halved
+        return false;
+    }
     for (int t = 0; t < NCARD; ++t) {
         DevGuard on_card(s.mp->cards[(size_t) t].dev);   // the addend landing place lives on the card that sums it
         if (!on_card.ok) return false;
@@ -635,12 +631,13 @@ bool alloc_rows(S& s, size_t rows) {
         // slots are what lets it (collect waits ev_read before it reuses one, so the depth only buys slack)
         if (cudaMalloc((void**) &s.l2_in[t], (size_t) s.dst_ring * rows * N * (size_t) s.add_bytes) != cudaSuccess) {
             s.l2_in[t] = nullptr;
+            (void) cudaGetLastError();   // the card said no to this chunk: halve it, leak nothing
             return false;
         }
     }
-    if (got != a.tier_total)   // row_ask() and this function are one number, and the arena was cut against it
+    if (got != priced)   // row_ask() and this function are one number, and the arena was cut against it
         std::fprintf(stderr, "fnx: l2pf: rows: the chunk priced for the envelope is %zu bytes, the chunk that landed"
-                             " is %zu\n", a.tier_total, got);
+                             " is %zu\n", priced, got);
     s.max_rows = (int) rows;
     return true;
 }
@@ -692,7 +689,12 @@ static void split_slots(S& s, size_t need_max) {
                                                  (double) total_b / (1024.0 * 1024.0 * 1024.0),
                                                  fnx::l2res::external_gib());
             const size_t keep = (size_t) (r * 1024.0 * 1024.0 * 1024.0);
-            const size_t room = free_b > keep ? free_b - keep : 0;
+            // l2_defer.hpp's widen_room_bytes: the new envelope is taken BEFORE the old one is freed, so the room is
+            // what is left above the reservation MINUS the envelope this card is still holding. Pricing the room
+            // against the DELTA alone asked the DRIVER for 2.17 GiB with 0.16 GiB above the floor -- a no it could
+            // never answer -- and the refused cudaMalloc's error 2 sat in the thread's last-error slot until
+            // prefill.cu:735 signed it as "hc read: out of memory" (grow_state_8010/strata-tp.log:44736-:44745).
+            const size_t room = fnx::l2defer::widen_room_bytes(free_b, keep, s.env_bytes);
             const size_t ask = 2 * need_max > s.env_bytes ? 2 * need_max - s.env_bytes : 0;
             const size_t grow = ask < room ? ask : room;
             if (grow >= MIB) {
@@ -708,6 +710,17 @@ static void split_slots(S& s, size_t need_max) {
                             want = n;
                             break;
                         }
+                }
+                else {
+                    (void) cudaGetLastError();   // a card that will not widen keeps its slots; that is an answer
+                    static int widen_said = 0;
+                    if (widen_said < 3) {
+                        ++widen_said;
+                        std::fprintf(stderr, "fnx: l2pf: slots: a layer streams %zu MiB and the %zu MiB envelope"
+                                             " cannot grow here (%zu MiB above the reservation, a new envelope needs"
+                                             " %zu MiB): the tail of that layer goes back to the cards\n",
+                                     need_max >> 20, s.env_bytes >> 20, room >> 20, (s.env_bytes + grow) >> 20);
+                    }
                 }
             }
         }
@@ -800,7 +813,7 @@ bool restore_stream_slots() {
             got = n;
             break;
         } else
-            env = nullptr;
+            env = nullptr, (void) cudaGetLastError();   // the narrower envelope is the answer; leak nothing upward
     if (!env) return false;   // the card is still borrowed: the slots stay off, the pass runs, a retry can come
     s.env = env;
     s.env_bytes = got;
@@ -899,6 +912,11 @@ void setup(Model& m, int max_rows) {
         free_all(s);
         cudaSetDevice(prev);
         std::fprintf(stderr, "fnx: l2pf: off: %s\n", why);
+        // A tier that turns ITSELF off must leave no error behind either. Every `return off(...)` below is a decision
+        // to carry on answering the way the run answered before the tier existed -- and the next unchecked
+        // cudaGetLastError() in the process belongs to the prompt path (prefill.cu:735), which would otherwise be
+        // blamed for a stream the engine gave up on deliberately.
+        (void) cudaGetLastError();
     };
     if (cudaSetDevice(s.dev) != cudaSuccess) return off("cudaSetDevice on the tier failed");
     // one card's slice of a routed expert's intermediate width: what a gate|up row is once the shard is taken
@@ -927,8 +945,10 @@ void setup(Model& m, int max_rows) {
         const size_t total = 2 * lc.stage_bytes;   // what was reserved, whatever the slots are cut into
         size_t got = 0;
         for (size_t n = total; n >= 2 * MIB && !s.env; n /= 2)
-            if (cudaMalloc((void**) &s.env, n) == cudaSuccess) got = n;
-            else s.env = nullptr;
+            if (cudaMalloc((void**) &s.env, n) == cudaSuccess)
+                got = n;
+            else
+                s.env = nullptr, (void) cudaGetLastError();   // a narrower envelope streams; it is not this run's error
         if (got) {
             s.env_bytes = got;
             split_slots(s, 0);   // the first cut: as many even slots as the pass may overlap; plan recuts by need
@@ -1129,7 +1149,7 @@ std::size_t deferred_rows_bytes(const Model& m, int max_rows_hint, bool* assumed
     if (cap > 0 && cap < ask) ask = cap;
     if (cap <= 0 && assumed) *assumed = true;   // FNX_PF_ROWS unnamed: the caller's default chunk is what is priced
     if (ask < MAXT) return 0;
-    return row_ask(ffs, ring, xring, add_bytes, (size_t) ask).tier_total;
+    return row_ask(ffs, ring, xring, add_bytes, (size_t) ask);
 }
 
 bool take(size_t i) {
@@ -1243,7 +1263,10 @@ bool fold_setup(S& s) {
     room.start();
     for (; want >= (2 * MIB) && !s.fold_store; want /= 2) {
         if (room.take(want) && cudaMalloc((void**) &s.fold_store, want) == cudaSuccess) s.fold_store_bytes = want;
-        else s.fold_store = nullptr;
+        else {
+            s.fold_store = nullptr;
+            (void) cudaGetLastError();   // halved on purpose: an optimization that cannot fit is not the run's error
+        }
     }
     if (!s.fold_store) return false;
     want = s.fold_store_bytes;   // the basis room is the same size as the base room: one row, one set of vectors
@@ -1251,6 +1274,7 @@ bool fold_setup(S& s) {
         cudaFree(s.fold_store);
         s.fold_store = nullptr;
         s.fold_store_bytes = 0;
+        (void) cudaGetLastError();   // the caller prints "fold: off" and the run answers as it did a moment ago
         return false;
     }
     s.fold_basis_bytes = want;
@@ -1261,8 +1285,10 @@ bool fold_setup(S& s) {
     if (cudaMalloc((void**) &s.fold_tabs, nrow * sizeof(DeltaTab)) != cudaSuccess ||
         cudaMalloc((void**) &s.fold_bad, nrow) != cudaSuccess ||
         cudaMalloc((void**) &s.fold_chan_tabs, nrow * sizeof(DeltaChanTab)) != cudaSuccess ||
-        cudaMalloc((void**) &s.fold_plane_tabs, nrow * sizeof(DeltaPlaneTab)) != cudaSuccess)
+        cudaMalloc((void**) &s.fold_plane_tabs, nrow * sizeof(DeltaPlaneTab)) != cudaSuccess) {
+        (void) cudaGetLastError();   // fold off, as above: the run answers the way it answered a moment ago
         return false;
+    }
     if (cudaMemset(s.fold_tabs, 0, nrow * sizeof(DeltaTab)) != cudaSuccess ||
         cudaMemset(s.fold_bad, 0, nrow) != cudaSuccess ||
         cudaMemset(s.fold_chan_tabs, 0, nrow * sizeof(DeltaChanTab)) != cudaSuccess ||
@@ -2626,6 +2652,7 @@ static bool fill_slot(int q) {
                 s.why = "the scratch ring could not be opened";
                 std::fprintf(stderr, "fnx: l2pf: off: %s\n", s.why.c_str());
                 zb_free(s);
+                (void) cudaGetLastError();   // the tier stopped streaming on purpose; nothing left for hc read to sign
                 return nullptr;
             }
         } else if (cudaEventSynchronize(s.zb_ev[s.zb_next]) != cudaSuccess) {

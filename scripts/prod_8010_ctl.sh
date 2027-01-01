@@ -146,7 +146,7 @@ LOOP_LOG="${LOOP_LOG:-$STATE_DIR/grow_loop.log}"
 TOOLS="$REPO/tools"
 PY="${STRATA_TP_PYTHON:-/run/media/utamaru/SSD-PUTU3C/strata_env/venv/bin/python3}"
 
-GROW_BIN_MD5="${GROW_BIN_MD5:-4146e11eb27a2bd5daaec678a902d385}"  # logs/tmp/s8z_gen_m3_resfix_gateB.txt（Step 8z 汎用化 M3b の host 側だけ。SASS は 0 行差分）
+GROW_BIN_MD5="${GROW_BIN_MD5:-c4aece7d229db2be221e95c400b3b883}"  # logs/tmp/s8z_gen_m3_resfix2_gateB.txt（Step 8z 汎用化 M3b-2 の host 側だけ。SASS は 0 行差分）
 GROW_SEATS="${GROW_SEATS:-24:370,40:449,27:311,44:402,3:78,15:494}" # logs/tmp/s8b18_loop/live/engine_online.log で実発火
 GROW_RANK="${GROW_RANK:-1}"
 # FNX_ZB_SWAP_FLOOR_MIB の C++ 既定は Step 2A-1 で「増分判定」になった（zero_boot.hpp:478-530 の parse_swap_gate:

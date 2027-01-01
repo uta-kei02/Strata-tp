@@ -237,9 +237,11 @@ size_t stage_envelope(double budget, double cap_gib, const std::vector<size_t>& 
 //
 // The two halves of the deferred demand are treated differently, because they are different kinds of ask. The parts
 // that are not negotiable are SUMMED here and taken out of the envelope the arena and its streamed slots share, so a
-// tier that reserved room for itself never finds its own arena standing on it. One prompt chunk's row buffers ARE
-// negotiable - alloc_rows() halves the chunk until the card takes it - so they are bounded at l2_pf.cu's TierRoom
-// instead of reserved: a tier with a small chunk answers with a small chunk, never by eating the growth loop's floor.
+// tier that reserved room for itself never finds its own arena standing on it. One prompt chunk's row buffers are
+// reserved HERE as well (M3b-2): setup's alloc_rows() takes them BEFORE `reserve: settled` prints, so a chunk left
+// outside the reservation is a floor breach on the very next pass - which is the boot that died at prefill.cu:735
+// `hc read: out of memory` (l2_defer.hpp's header names the log). What stays negotiable, and bounded by l2_pf.cu's
+// TierRoom, is asking DOWN below that chunk: a tier with a small chunk answers with a small chunk.
 // With FNX_L2_DEFER_CONTRACT=0 - which is what classic always is, through contract_on() - this returns `budget`
 // untouched, so the envelope, the bytes and the log line are what every build before this one had.
 double tier_envelope(double total_gib, double free_gib, double reserve_gib, double budget_gib, const Model& m,
@@ -247,7 +249,8 @@ double tier_envelope(double total_gib, double free_gib, double reserve_gib, doub
     const bool on = fnx::l2defer::contract_on();
     if (!on) return budget_gib;
     bool assumed = false;
-    const size_t rows_b = pf::deferred_rows_bytes(m, pf::kDefaultPfRows, &assumed);   // bounded, not reserved
+    const size_t rows_b = pf::deferred_rows_bytes(m, pf::kDefaultPfRows, &assumed);   // one prompt chunk: reserved,
+                                                                                      // its halves are what TierRoom bounds
     const size_t fold_b = pf::deferred_fold_bytes();
     const size_t table_b = pf::deferred_table_bytes();
     const size_t dec_b = dec::deferred_bytes(m);

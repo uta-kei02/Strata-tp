@@ -99,6 +99,12 @@ constexpr int NL = 48;
 constexpr int NEXP = 512;
 constexpr int TOPK = 10;
 constexpr int MAXT = 16;
+// N and FF are model.hpp:42-43 too (the row width a chunk's buffers are sized by, and the routed-expert intermediate
+// width of the model). l2_pf.cu's alloc_rows() takes the SLICE one card owns -- s.ffs = cards[1].ff1 - cards[1].ff0 --
+// which for a two-card split of FF = 640 is 320; that is the number the live boot's chunk was priced at, and the sum
+// below answers the 0.16 GiB grow_state_8010/strata-tp.log:44714 printed for the same FNX_PF_ROWS=1024.
+constexpr int N = 2560;
+constexpr int FF = 640;
 
 const unsigned long long GS = 721920ull;
 const unsigned long long DS = 364288ull;
@@ -1479,6 +1485,129 @@ void g4_another_gpus_reserve() {
     unsetenv("FNX_VRAM_PCT");
 }
 
+// The boot that died at the prompt path, replayed to the MiB (M3b-2, 2027-01-01 15:05, stage 4146e11e).
+//
+// grow_state_8010/strata-tp.log, the last block of the file:
+//   :44714 l2: reserve: two-tier contract: ... reserves 0.49 GiB (difference 0.25 + tables 0.003 + decode 0.007
+//          + probe 0.001, margin 0.23); the arena and its slots take 9.27 of the 9.76 GiB envelope; "a prompt chunk
+//          wants 0.16 GiB and is bounded above that rather than reserved"
+//   :44716 l2: card 2 RTX 5070: arena 7.00 GiB (free 11.26, reserve 1.50, cap 8.00), slots 1111 MiB x2
+//   :44736 l2: reserve: settled: ... 1.66 GiB of 11.5 is free and 1.50 GiB was promised -- kept
+//   :44741 warm: prompt path (64 tokens) ...
+//   :44745 sfnx: failed: prefill: hc read: out of memory
+//
+// Two defects, both arithmetic and both in functions this file already calls:
+//   (a) the 0.43 GiB between :44716 and :44736 is fold 0.253 + tables 0.003 + decode 0.007 + ONE PROMPT CHUNK 0.167,
+//       and the chunk was priced but deliberately NOT reserved. So the receipt printed 1.66 GiB -- 0.16 GiB above the
+//       1.50 GiB floor, which is LESS than one chunk (0.171 GiB) -- and any ask after it was a floor breach.
+//   (b) split_slots() measured its widening against the DELTA it wanted while cudaMalloc is asked for the WHOLE
+//       replacement envelope (2.17 GiB of slots, the old one still held). The driver refused, and a refused
+//       cudaMalloc leaves cudaErrorMemoryAllocation in the thread's last-error slot. pf_hc_read()
+//       (prefill.cu:687-:735) allocates nothing at all, so the "out of memory" the boot died of was that leftover
+//       error, signed at prefill.cu:735 lines later.
+//
+// Everything below is computed by production: l2res::decide, tpopt::expert_budget_gib, l2defer::chunk_bytes /
+// fold_bytes / table_bytes / dec_bytes / demand / envelope_after / free_after_envelope / widen_room_bytes. The sizes
+// this fixture hands in are the ones the live boot printed or the ones the model's geometry fixes (N, FF, TOPK, NEXP,
+// rows = FNX_PF_ROWS 1024); the two job tables are KB-scale next to these MiB, so they come in as 0 and the chunk sum
+// stays a lower bound -- the same convention dec_b uses above.
+void g4_the_boot_that_died_at_hc_read() {
+    setenv("FNX_VRAM_PCT", "100", 1);          // grow_8010.run.json
+    setenv("FNX_PF_ROWS", "1024", 1);          // ... the chunk the live boot priced at 0.16 GiB
+    const std::size_t rows_live = 1024;
+    const std::size_t ffs_live = (std::size_t) FF / 2;   // one card's routed-expert slice of a 2-card split
+    const std::size_t chunk_b =
+        fnx::l2defer::chunk_bytes(rows_live, TOPK, N, (std::size_t) ffs_live, 2, 3, 2, NEXP, 2, 0, 0, 0);
+    const double chunk_gib = (double) chunk_b / (1024.0 * 1024.0 * 1024.0);
+    std::printf("    hc-read replay: one prompt chunk of %zu rows = %.3f GiB (the live contract line :44714 printed"
+                " 0.16)\n",
+                rows_live, chunk_gib);
+    check(chunk_gib > 0.15 && chunk_gib < 0.20,
+          "chunk_bytes() answers the size the 8010 printed for the same model and FNX_PF_ROWS=1024 (it answered " +
+              std::to_string(chunk_gib) + ")");
+    check(fnx::l2defer::chunk_bytes(2 * rows_live, TOPK, N, (std::size_t) ffs_live, 2, 3, 2, NEXP, 2, 0, 0, 0) > chunk_b,
+          "and it grows with the chunk, so a halved chunk is what a refusal answers with");
+    check(fnx::l2defer::chunk_bytes(0, TOPK, N, (std::size_t) ffs_live, 2, 3, 2, NEXP, 2, 0, 0, 0) == 0,
+          "no chunk, no ask");
+
+    const double g_total = 11.5, g_free = 11.26;
+    const double keep = fnx::l2res::decide(g_total, 1.5, 0.0).gib;   // FNX_L2_EXTERNAL_RESERVE_GIB 1.500
+    const double budget = tpopt::expert_budget_gib(g_total, g_free, keep);
+    check(budget > 9.75 && budget < 9.77, "the budget is the 9.76 GiB :44714 printed (it answered " +
+                                              std::to_string(budget) + ")");
+    const std::size_t nrow = (std::size_t) NL * (std::size_t) NEXP;
+    const std::size_t fold_b = fnx::l2defer::fold_bytes(fnx::deltafold::mib_cap(), nrow);
+    const std::size_t tables_b = fnx::l2defer::table_bytes(nrow, 2, 4);
+    // the decode window the G4 block above hands in, unchanged: production's l2_dec.cu priced the live one at
+    // 0.007 GiB (:44714), so this fixture is a deliberate UPPER bound -- it makes the sum harder to pass, not easier
+    const std::size_t dec_b =
+        fnx::l2defer::dec_bytes(0, 0, (std::size_t) MAXT * TOPK, 4096, 5120, nrow, 2, true, 0, false);
+    const std::size_t misc_b = (1u << 20) + 16 + 16;
+    const double named_gib = (double) (fold_b + tables_b + dec_b + misc_b + chunk_b) / (1024.0 * 1024.0 * 1024.0);
+    std::printf("    hc-read replay: fold %.3f + tables %.3f + decode %.3f + probe %.3f + chunk %.3f = %.3f GiB of"
+                " named asks (the boot spent 0.43 between :44716 and :44736)\n",
+                (double) fold_b / (1024.0 * 1024.0 * 1024.0), (double) tables_b / (1024.0 * 1024.0 * 1024.0),
+                (double) dec_b / (1024.0 * 1024.0 * 1024.0), (double) misc_b / (1024.0 * 1024.0 * 1024.0), chunk_gib,
+                named_gib);
+    check(named_gib > 0.42 && named_gib < 0.46, "the named asks add up to the 0.43 GiB the boot spent after it"
+                                                " printed its reservation -- nothing is left unaccounted for");
+
+    // (a) the chunk reserved: the envelope shrinks, the asks land, and the floor still stands with a CHUNK to spare
+    const fnx::l2defer::Demand d_new = fnx::l2defer::demand(g_total, fold_b, tables_b, dec_b, misc_b, chunk_b, false);
+    const double env_new = fnx::l2defer::envelope_after(budget, d_new, true);
+    const double spare_new = g_free - env_new - keep - named_gib;   // room above the floor once every ask has landed
+    std::printf("    hc-read replay, contract as of now: envelope %.2f GiB -> arena and slots, %.3f GiB of asks land,"
+                " %.2f GiB free at the end (%.3f GiB above the floor: %s one chunk)\n", env_new, named_gib,
+                fnx::l2defer::free_after_envelope(g_free, env_new, d_new), spare_new,
+                spare_new + 1e-9 >= chunk_gib ? "at least" : "less than");
+    check(spare_new > 0.20 && spare_new < 0.25, "the margin keeps its measured meaning: 0.23 GiB of runtime headroom"
+                                                " above the floor, exactly as :44714 printed");
+    check(spare_new + 1e-9 >= chunk_gib, "and with the chunk INSIDE the reservation, the ask that follows the receipt"
+                                         " still finds a whole chunk above the floor -- the first warm pass is never"
+                                         " refused, so alloc_rows() never halves and nothing is refused at all");
+    check(fnx::l2defer::free_after_envelope(g_free, env_new, d_new) + 1e-9 >= keep,
+          "the growth loop's 1.50 GiB floor stands once every ask this tier makes has landed");
+    check(env_new + named_gib <= budget + 1e-9, "the envelope AND every named ask together stay inside `free minus"
+                                                " the reservation` -- the one inequality the receipt promised to keep"
+                                                " for the whole life of the process, not for one moment of it");
+
+    // (b) the widening: measured against the WHOLE replacement, this card asks nothing -- so it is never refused
+    const std::size_t gib_b = 1024ull << 20;
+    const std::size_t free_settled_b = (std::size_t) (1.66 * (double) gib_b);   // :44736, cudaMemGetInfo's own answer
+    const std::size_t env_bytes = (std::size_t) 1111 * 2 * (1u << 20);          // slots 1111 MiB x2 = the envelope
+    const std::size_t keep_b = (std::size_t) (keep * (double) gib_b);
+    check(fnx::l2defer::widen_room_bytes(free_settled_b, keep_b, env_bytes) == 0,
+          "a 2.17 GiB envelope cannot be replaced with 1.66 GiB free above a 1.50 GiB floor, so the widening asks for"
+          " nothing: it cannot be refused, and it cannot leave error 2 for prefill.cu:735 to sign");
+    const std::size_t wide_free_b = (std::size_t) (8.0 * (double) gib_b);
+    check(fnx::l2defer::widen_room_bytes(wide_free_b, keep_b, env_bytes) > env_bytes,
+          "a card with real room may still widen (this one answers more than a whole envelope of room)");
+    check(fnx::l2defer::widen_room_bytes(keep_b, keep_b, env_bytes) == 0 &&
+              fnx::l2defer::widen_room_bytes(0, keep_b, env_bytes) == 0,
+          "and at or under the floor it asks for nothing at all, without ever touching the driver");
+
+    // the same two properties on every card size the plan has to survive
+    for (double t : {8.0, 12.0, 16.0, 24.0}) {
+        const double r = fnx::l2res::decide(t, 1.5, 0.0).gib;
+        const double b = tpopt::expert_budget_gib(t, t * 0.98, r);
+        const fnx::l2defer::Demand d = fnx::l2defer::demand(t, fold_b, tables_b, dec_b, misc_b, chunk_b, false);
+        const double e = fnx::l2defer::envelope_after(b, d, true);
+        const double left = fnx::l2defer::free_after_envelope(t * 0.98, e, d);
+        std::printf("    hc-read replay, %.0f GiB card: budget %.2f -> envelope %.2f, %.2f GiB free at the end\n", t, b,
+                    e, left);
+        check(e >= fnx::l2defer::kMinEnvelopeGib - 1e-9, "the envelope never drops under the 2.00 GiB that keeps a"
+                                                         " tier alive on any of these cards");
+        check(left + 1e-9 >= (r < b ? r : b), "and what is free at the end keeps the reservation this card can pay"
+                                             " -- or the envelope floor, which is the same answer on a card that"
+                                             " cannot pay both");
+        check(fnx::l2defer::widen_room_bytes((std::size_t) (left * (double) gib_b), (std::size_t) (r * (double) gib_b),
+                                             env_bytes) <= (std::size_t) (left * (double) gib_b),
+              "a widening never asks for more than the card has free above its floor");
+    }
+    unsetenv("FNX_VRAM_PCT");
+    unsetenv("FNX_PF_ROWS");
+}
+
 // The picks scale the REAL box runs on (review 2). A look's counter sums the cards'
 // [decode|prompt][NL][NEXP] table (l2_offload.cu:3852-3856), so one routed row is TOPK x NL picks -- on this
 // 48-layer / top-10 build x480. That is the difference between a rule that runs and a rule that is dead code:
@@ -1827,6 +1956,7 @@ int main(int argc, char** argv) {
     g3_the_box_calibration();
     verdict("phase 11 G3  pool bound and CPU share, calibrated for four boxes and this one");
     g4_another_gpus_reserve();
+    g4_the_boot_that_died_at_hc_read();
     verdict("phase 12 G4  8 / 12 / 16 / 24 GiB tier cards, and the growth loop's own free floor");
     g4_a_short_probe_inside_a_long_session();
     verdict("phase 13 G4  the re-lay at the real picks scale: 33,600 / 221,000 / 8,451,000, and the retreat");

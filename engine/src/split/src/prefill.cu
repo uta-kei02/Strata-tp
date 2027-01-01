@@ -686,6 +686,15 @@ void pf_lt_calibrate(Engine::Pf& p, cudaStream_t s) {
 // the hyper-connection read for C rows (see hc.cuh for what it computes)
 void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down, const Q8S& w_up,
                 const uint16_t* w_inj, float eps, float* mixed, float* inject, int C, cudaStream_t s, __half* mixh = nullptr) {
+    // Step 8z M3b-2: this function ENDS with `ckc(cudaGetLastError(), "hc read")` (:735), and it asks the card for
+    // NO memory of its own -- no cudaMalloc, no cudaHostAlloc, only launches and cublas calls. So when that
+    // checkpoint fired with "out of memory" on the 2027-01-01 8010 boot (grow_state_8010/strata-tp.log:44745, right
+    // after l2_pf.cu's `reserve: settled` receipt at :44736), error 2 had been left in this thread's last-error slot
+    // by somebody else's refused ask: an allocator the engine had already decided to live with. Draining it here
+    // costs nothing -- a real failure of one of THIS function's launches is still reported by the check below, and a
+    // sticky one (an illegal address, say) re-surfaces at the next launch or sync -- and it means a tier that could
+    // not stream can no longer take the whole server down with the message "prefill: hc read: out of memory".
+    (void) cudaGetLastError();
     k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);   // the inject rows here
     k_q8s_f16<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) LR * D, p.wh);
 #if !FNX_HIP

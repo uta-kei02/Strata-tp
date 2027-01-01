@@ -323,7 +323,7 @@ pairs re-laid whatever the turn looked like. **Step 8z (M1 / M2 / M3, commit `42
 of those with a formula that reads the box and the model: `auto` (or nothing set) computes, a named number
 wins, and the boot prints the arithmetic in one line before it uses it. Host C++ and the ops scripts only -
 **0 new CUDA kernels**, and the linked `sm_75` SASS is byte for byte what it was (`c900ea9d9ceede5adeee41a814250396`,
-14,410,335 lines, **0 diff lines**, 3,542 symbols unchanged, `logs/tmp/s8z_gen_m3_gateB.txt`). `classic`
+14,410,335 lines, **0 diff lines**, 3,542 symbols unchanged, `logs/tmp/s8z_gen_m3_resfix2_gateB.txt`). `classic`
 (`FNX_ZERO_BOOT=0`) runs none of it, and `CLASSIC_STRIP` (`scripts/prod_8010_ctl.sh:178`) `env -u`s the
 grow-side variables on both an explicit `switch classic` and an automatic fallback.
 
@@ -343,12 +343,12 @@ page-cache reclaim, which is 75% of 32 logical CPUs here (`:877`).
 | `FNX_ZB_FILL_SCRATCH` | hydrate and refill write into a per-card pinned ring with a documented DMA lifetime, not into the pool (`engine/src/split/src/fill_arena.hpp`, `engine.cu:1663` / `:1820`) |
 | `FNX_ZB_PF_SEED`, `FNX_L3_DROP_PROMOTED` | rows already cut from the file seed the pool in a free slot - never by eviction (`engine/src/split/src/l3_pool.hpp:468`) - and frames a higher tier now holds come back without ever releasing a pinned seat (`:549`) |
 | `FNX_L2_RESERVE_GIB`, `FNX_L2_EXTERNAL_RESERVE_GIB` | one formula for a tier card's reservation: unset keeps `classic`'s 2.0 GiB, `auto` asks `clamp(max(1.0, 10 %, external), 0.5, 25 %)`, a number means that number (`engine/src/split/src/l2_reserve.hpp:55-96`) |
-| `FNX_L2_DEFER_CONTRACT`, `FNX_L2_DEFER_MARGIN_GIB` | a reservation is a promise for the life of the process, not the moment it was printed: the tier holds its own later asks (fold, expert tables, decode windows, probe) out of its arena's envelope, bounds a chunk it can shrink, and keeps a runtime margin of `clamp(max(0.20, 2 %), 0.20, 0.75)` GiB (`engine/src/split/src/l2_defer.hpp:162`, `src/split/src/l2_pf.cu:563`) |
+| `FNX_L2_DEFER_CONTRACT`, `FNX_L2_DEFER_MARGIN_GIB` | a reservation is a promise for the life of the process, not the moment it was printed: the tier holds its own later asks (fold, expert tables, decode windows, probe, **and one prompt chunk**) out of its arena's envelope, keeps a runtime margin of `clamp(max(0.20, 2 %), 0.20, 0.75)` GiB, and asks a slot widening only for what fits above the floor **with the old envelope still held** (`engine/src/split/src/l2_defer.hpp:162` / `:185` / `:205`, `src/split/src/l2_pf.cu:550` / `:697`) |
 | `FNX_L2_DYN_SHAPE` | the re-lay is sized by the turn: `ref_picks = ref_tokens x TOPK x NL`, so a 70-token turn asks 57 of 256 pairs and a long turn asks the full 256 (`engine/src/split/src/l2_dyn_shape.hpp:106`, `:135`) |
 
 | Gate | What was measured |
 |---|---|
-| Gate S-v2 (desk, `CUDA_VISIBLE_DEVICES=""`) | `engine/src/split/tools/lifecycle_sim_test.cpp`: **13 / 13 phases** - boot plan to real pool sizes on four boxes, a cold-start warm pass not bypassed, the ring byte-exact at `slots=1`, a 6,144-row streaming pass, a 69-row bypass writing 108 and 400 rows, `classic` unchanged, cut volumes and bounds, empty pool to seeded pool to 50 decode windows, the tier's own seeding, four-box calibration, 8 / 12 / 16 / 24 GiB tier cards with the tier's own later asks subtracted (the 5070's measured 481 MiB), and the re-lay at the real picks scale - plain plus **ASan+UBSan x3** and **TSan x3** all clean, and the **three-layer contract** (`prod_8010_ctl.sh --dry-run` through the real `out/run_strata_tp.sh` into the C++ parsers) **6 / 6** |
+| Gate S-v2 (desk, `CUDA_VISIBLE_DEVICES=""`) | `engine/src/split/tools/lifecycle_sim_test.cpp`: **13 / 13 phases** - boot plan to real pool sizes on four boxes, a cold-start warm pass not bypassed, the ring byte-exact at `slots=1`, a 6,144-row streaming pass, a 69-row bypass writing 108 and 400 rows, `classic` unchanged, cut volumes and bounds, empty pool to seeded pool to 50 decode windows, the tier's own seeding, four-box calibration, 8 / 12 / 16 / 24 GiB tier cards with the tier's own later asks subtracted (the 5070's measured 481 MiB) **plus the boot that died at `hc read` replayed** (chunk 0.163 GiB reserved, 0.230 GiB of headroom above the floor, no doomed widening), and the re-lay at the real picks scale - plain plus **ASan+UBSan x3** and **TSan x3** all clean, and the **three-layer contract** (`prod_8010_ctl.sh --dry-run` through the real `out/run_strata_tp.sh` into the C++ parsers) **6 / 6** |
 | Gate A (desk) | 56 C++ units, **55 pass** (`card_check_test` alone needs a card), build diagnostics **0**; ASan 15 units x3 and TSan 3 units x3 clean |
 | Gate B (linked stage) | incremental `build_sm75` rc=0, resource table **0 diff lines**, 3,542 symbols unchanged and added 0, SASS md5 **0 diff lines**; shipping binary `443db65350dbde071a851c9350f419be` untouched |
 
@@ -375,6 +375,21 @@ envelope is cut after the tier's own later asks are held back, a chunk that woul
 instead of eating it, and the boot prints `two-tier contract` and `settled` so a promise and a measurement can be
 compared instead of inferred. On the 5070's own numbers Gate S proves **1,536 MiB still free** after every ask
 lands, where the old arithmetic answers 1,055 MiB.
+
+That contract then failed on the box it was written for, twice over, and **M3b-2** is the fix (`16b5332d3` → here). The
+boot it bought printed `settled: ... 1.66 GiB ... kept` and died four lines later in the 64-token warm with
+`prefill: hc read: out of memory` (`grow_state_8010/strata-tp.log:44736` / `:44745`): the 0.43 GiB between the arena line
+and that receipt was fold 0.253 + tables 0.003 + decode 0.007 + **one prompt chunk 0.167**, and the chunk had been left
+*outside* the reservation - so the receipt was true for one instant and false for the next pass, which had 0.16 GiB above
+the floor and wanted 0.17 (M3b-2 moves `chunk_bytes()` - `engine/src/split/src/l2_defer.hpp:162`, the same shape
+`l2_pf.cu:541` allocates - into `demand()` `:205`). The ask that actually crossed the floor was a streamed-slot widening
+measured against its DELTA while `cudaMalloc` is handed the WHOLE replacement envelope: `room = free - keep` asked a card
+with 1.66 GiB free for 2.33 GiB, the driver said no, and a refused `cudaMalloc` leaves `cudaErrorMemoryAllocation` in the
+thread - which `pf_hc_read()` (`engine/src/split/src/prefill.cu:687-:735`, which allocates nothing) signed as its own at
+`:735`. So a widening is now priced by `widen_room_bytes()` (`l2_defer.hpp:185`, `l2_pf.cu:697`: on this box it asks for
+nothing, and says so once), and **every ask the engine has decided to live with drains `cudaGetLastError()`**
+(`l2_pf.cu:594 / :624 / :634 / :715 / :816 / :919 / :951 / :1268 / :1277 / :1289 / :2655`, `prefill.cu:697`) - a tier that
+cannot stream can no longer take the server down with someone else's error number.
 
 Two things were measured to death rather than shipped. Cutting only the experts the router picked cannot be done
 from the host: the picks live on the device (`p.topi`, written at `engine/src/split/src/prefill.cu:2641`) while
