@@ -20,6 +20,7 @@
 #include "pf_pass_stats.hpp"   // ... and the per-pass bundles the swap and fold figures are answered into
 #include "l4_bank.hpp"   // FNX_L4_PF_BANK: a streamed slot's row can come out of a cut bank instead of the platter
 #include "l2_pf_min_rows.hpp"   // FNX_L2_PF_MIN_ROWS: when a pass is too short for the tier's stream to pay for itself
+#include "l2_defer.hpp"   // Step 8z M3b: the tier's OWN later asks, so its reservation is a promise and not a moment
 #include "../../tpopt/tp_opt.hpp"
 
 #include <cuda_runtime.h>
@@ -531,11 +532,71 @@ void free_all(S& s) {
     s.slot_bytes = 0;
 }
 
-// the row-sized buffers, at most `rows` chunk rows; freed and tried again at half the size when the card says no
+// One prompt chunk's tier-side buffers, sized the way alloc_rows() below sizes them: one place, so the number the
+// arena's envelope is cut against (l2_pf.hpp's deferred_rows_bytes, read by l2_offload.cu before the arena asks for
+// a byte) and the bytes that actually reach the card cannot drift apart. alloc_rows() checks its own running total
+// against this and says so if they ever disagree. The cards' addend landing place (s.l2_in, :575) is NOT here: it
+// lives on the tensor-parallel cards, and this reservation is about the tier.
+struct RowAsk {
+    size_t xin = 0, part = 0, gu = 0, h16 = 0, pairs = 0, small = 0, jobs = 0, vec = 0, tier_total = 0;
+};
+
+RowAsk row_ask(int ffs, int ring, int xring, int add_bytes, size_t rows) {
+    RowAsk a;
+    const size_t P = rows * (size_t) TOPK;
+    a.xin = std::max(rows * (size_t) N * sizeof(__half), rows * q8_1_bytes(N));
+    a.part = P * (size_t) N * sizeof(float);
+    a.gu = P * 2 * (size_t) ffs * sizeof(float);
+    a.h16 = P * (size_t) ffs * sizeof(__half);
+    a.pairs = P * (sizeof(int) + sizeof(float));   // a chunk's top-k indices and weights, one set per rows seat
+    a.small = (size_t) NEXP * sizeof(int) * 2 + sizeof(int);
+    a.jobs = (size_t) 2 * (((P / (size_t) PF_JOB) + (size_t) NEXP) * sizeof(BigJob));
+    a.vec = (size_t) ring * NCARD * rows * (size_t) N * (size_t) add_bytes;
+    a.tier_total = a.part + a.gu + a.h16 + (a.xin + a.pairs) * (size_t) xring + a.small + a.jobs + a.vec;
+    return a;
+}
+
+// The enforcement half of the two-tier contract (l2_defer.hpp): every ask made after the arena was cut has to leave
+// tier 1 standing. start() reads the card once and counts down, so a chain of small asks cannot each pass a check
+// made against the same free number. With the contract off - which is what classic always is - left is unbounded
+// and the behaviour is exactly the one every build before this one had: ask, halve, retry.
+struct TierRoom {
+    size_t left = ~(size_t) 0;
+    bool guarded = false;
+    void start() {
+        guarded = fnx::l2defer::contract_on();
+        if (!guarded) return;
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            guarded = false;   // a card that will not answer is not why a working server stops
+            return;
+        }
+        const double r = fnx::l2res::resolve(l2::ctx().reserve_gib, (double) total_b / fnx::l2defer::kGib,
+                                             fnx::l2res::external_gib());
+        const size_t keep = (size_t) (r * fnx::l2defer::kGib);
+        left = free_b > keep ? free_b - keep : 0;
+    }
+    bool take(size_t n) {
+        if (n > left) return false;
+        left -= n;
+        return true;
+    }
+};
+
+// the row-sized buffers, at most `rows` chunk rows; freed and tried again at half the size when the card says no,
+// and refused whole when the chunk would bring the card under its reservation - a smaller chunk answers, never a
+// growth loop that stops seeing a free card (logs/tmp/s8z_gen_m3_systest_report.md sec.6-2)
 bool alloc_rows(S& s, size_t rows) {
     const size_t P = rows * TOPK;
+    const RowAsk a = row_ask(s.ffs, s.ring, s.xring, s.add_bytes, rows);
     size_t got = 0;
+    TierRoom room;
+    room.start();
     auto try_alloc = [&](void** p, size_t n) {
+        if (!room.take(n)) {
+            *p = nullptr;
+            return false;
+        }
         if (cudaMalloc(p, n ? n : 1) != cudaSuccess) {
             *p = nullptr;
             return false;
@@ -577,6 +638,9 @@ bool alloc_rows(S& s, size_t rows) {
             return false;
         }
     }
+    if (got != a.tier_total)   // row_ask() and this function are one number, and the arena was cut against it
+        std::fprintf(stderr, "fnx: l2pf: rows: the chunk priced for the envelope is %zu bytes, the chunk that landed"
+                             " is %zu\n", a.tier_total, got);
     s.max_rows = (int) rows;
     return true;
 }
@@ -875,7 +939,13 @@ void setup(Model& m, int max_rows) {
     } else
         s.stream = false;
 
-    // the run tables: the tier's own in device memory, the cards' in mapped pinned RAM they can read from any card
+    // the run tables: the tier's own in device memory, the cards' in mapped pinned RAM they can read from any card.
+    // Step 8z M3b: l2_offload.cu already RESERVED these through l2_defer.hpp's tier 2, so this guard is a belt -
+    // it fires only on a card that could not pay for what its own boot line printed it was taking.
+    TierRoom tables_room;
+    tables_room.start();
+    if (!tables_room.take((size_t) NL * NEXP * sizeof(int)))
+        return off("its own expert table would cross the tier's reservation (FNX_L2_DEFER_CONTRACT=0 is the retreat)");
     if (cudaMalloc((void**) &s.run_tier, (size_t) NL * NEXP * sizeof(int)) != cudaSuccess)
         return off("no room on the tier for its expert table");
     if (cudaHostAlloc((void**) &s.run_host, (size_t) NL * NEXP * sizeof(int), cudaHostAllocMapped) != cudaSuccess)
@@ -884,6 +954,8 @@ void setup(Model& m, int max_rows) {
     for (int t = 0; t < NCARD; ++t)
         for (int q = 0; q < 2; ++q)
             for (int r = 0; r < PF_PIPE_MAX; ++r) {
+                if (!tables_room.take(tbytes))
+                    return off("its expert maps would cross the tier's reservation (FNX_L2_DEFER_CONTRACT=0 is the retreat)");
                 if (cudaMalloc((void**) &s.ep[t][q][r], tbytes) != cudaSuccess) return off("no room on the tier for its expert maps");
                 if (cudaMallocHost((void**) &s.hep[t][q][r], tbytes) != cudaSuccess) return off("no pinned host memory for its expert maps");
             }
@@ -969,6 +1041,23 @@ void setup(Model& m, int max_rows) {
             if (alloc_rows(s, rows)) got_rows = true;
         }
     if (!got_rows) return off("no room left on the card after its arena for a chunk of its expert rows");
+    // The two-tier contract's receipt: every one of this tier's own later asks has landed, and this is what is left
+    // for whoever is outside. nvidia-smi reads the same number, so a boot that promised 1.50 GiB and delivered
+    // 1.15 GiB says which of the two was wrong instead of leaving it to a growth loop to work out (the 8010 did
+    // exactly that, and grow_loop.log has been declining to distil ever since).
+    if (fnx::l2defer::contract_on()) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            const double keep = fnx::l2res::resolve(l2::ctx().reserve_gib, (double) total_b / fnx::l2defer::kGib,
+                                                    fnx::l2res::external_gib());
+            const double free_gib = (double) free_b / fnx::l2defer::kGib;
+            std::fprintf(stderr,
+                         "fnx: l2: reserve: settled: every byte this tier asked for has landed, %.2f GiB of %.1f is"
+                         " free and %.2f GiB was promised to whoever is outside -- %s\n",
+                         free_gib, (double) total_b / fnx::l2defer::kGib, keep,
+                         free_gib + 1e-9 >= keep ? "kept" : "SHORT, and the ask above that crossed it is named");
+        }
+    }
     cudaSetDevice(prev);
 
     c.ok = s.ok = true;
@@ -1001,6 +1090,46 @@ void setup(Model& m, int max_rows) {
                      s.add_h ? "f16" : "f32", s.pull ? "on their own lane" : "on the card's own stream",
                      s.early_in ? "before the router" : "after its top-k", s.dst_ring,
                      s.xcopy ? "their own lane" : "the GEMM stream", s.xring, s.env_bytes >> 20);
+}
+
+// ------------------------------------------------------------------ what the tier will ask for later (l2_pf.hpp)
+//
+// Host arithmetic only: no CUDA call, no card, no state. l2_offload.cu asks these three BEFORE the arena is cut, so
+// the bytes the tier needs afterwards are standing somewhere other than the reservation it printed. Each sum is the
+// consumer's own: fold_setup() and alloc_rows() are the shape these mirror, row_ask() is shared with alloc_rows()
+// for the negotiable half, and the boot prints a receipt when the two disagree.
+std::size_t deferred_table_bytes() {
+    return fnx::l2defer::table_bytes((std::size_t) NL * (std::size_t) NEXP, NCARD, PF_PIPE_MAX);
+}
+
+std::size_t deferred_fold_bytes() {
+    // the same door fold_setup() walks through: FNX_PF_DELTA_FOLD without FNX_PF_DELTA_SWAP writes no difference
+    // down, so nothing is asked for and nothing has to be reserved
+    if (!fnx::deltafold::on() || !evac::pf_delta_swap()) return 0;
+    // l2_defer.hpp's fold_bytes is the same sum Gate S's G4 grades: the knob (bases + vectors, split in two by
+    // fold_setup) and the four entry tables, one seat per row of the model
+    return fnx::l2defer::fold_bytes(fnx::deltafold::mib_cap(), (std::size_t) NL * (std::size_t) NEXP);
+}
+
+std::size_t deferred_rows_bytes(const Model& m, int max_rows_hint, bool* assumed) {
+    if (assumed) *assumed = false;
+    if (l2::pf_knob() == 0) return 0;   // no streamed prompt path: no chunk, no chunk buffers
+    if (env_flag("FNX_PF_MOE_Q8")) return 0;   // the q8_1 activation path never reaches alloc_rows()
+    const int ffs = (int) (m.cards[(size_t) (NCARD >= 2 ? 1 : 0)].ff1 - m.cards[(size_t) (NCARD >= 2 ? 1 : 0)].ff0);
+    if (ffs <= 0) return 0;
+    // the same reads and the same clamps setup() applies, so the priced chunk is the chunk setup() would try for
+    int ring = (int) env_int("FNX_L2_PF_RING", 2);
+    if (ring < 1 || ring > PF_PASS_MAX) ring = 2;
+    int xring = (int) env_int("FNX_L2_PF_XRING", 3);
+    if (xring < 2 || xring > XRING_MAX) xring = 3;
+    if (env_int("FNX_L2_PF_XCOPY", 1) == 0) xring = 2;
+    const int add_bytes = env_int("FNX_L2_PF_FP16", 1) != 0 ? 2 : 4;
+    long long ask = max_rows_hint;
+    const long long cap = env_int("FNX_PF_ROWS", 0);
+    if (cap > 0 && cap < ask) ask = cap;
+    if (cap <= 0 && assumed) *assumed = true;   // FNX_PF_ROWS unnamed: the caller's default chunk is what is priced
+    if (ask < MAXT) return 0;
+    return row_ask(ffs, ring, xring, add_bytes, (size_t) ask).tier_total;
 }
 
 bool take(size_t i) {
@@ -1107,13 +1236,18 @@ bool fold_setup(S& s) {
     // quarter gigabyte, which on this tier is room the streamed slots were promised.
     size_t want = fnx::deltafold::mib_cap() / 2;
     if (!want) return false;
+    // Step 8z M3b: this is the ask l2_offload.cu reserves a place for up front (l2_defer.hpp's tier 2), and the card
+    // is asked for it only down to that floor. Today it halved until the DRIVER said no, which is how a "1.50 GiB
+    // kept" boot reached 1,174 MiB free.
+    TierRoom room;
+    room.start();
     for (; want >= (2 * MIB) && !s.fold_store; want /= 2) {
-        if (cudaMalloc((void**) &s.fold_store, want) == cudaSuccess) s.fold_store_bytes = want;
+        if (room.take(want) && cudaMalloc((void**) &s.fold_store, want) == cudaSuccess) s.fold_store_bytes = want;
         else s.fold_store = nullptr;
     }
     if (!s.fold_store) return false;
     want = s.fold_store_bytes;   // the basis room is the same size as the base room: one row, one set of vectors
-    if (cudaMalloc((void**) &s.fold_basis, want) != cudaSuccess) {
+    if (!room.take(want) || cudaMalloc((void**) &s.fold_basis, want) != cudaSuccess) {
         cudaFree(s.fold_store);
         s.fold_store = nullptr;
         s.fold_store_bytes = 0;
@@ -1121,6 +1255,9 @@ bool fold_setup(S& s) {
     }
     s.fold_basis_bytes = want;
     const size_t nrow = (size_t) NL * NEXP;
+    // the four entry tables ride with the two pools: no room for the whole fold is no fold at all, and the run keeps
+    // answering the way it answered a moment ago
+    if (!room.take(fnx::l2defer::fold_tables_bytes(nrow))) return false;
     if (cudaMalloc((void**) &s.fold_tabs, nrow * sizeof(DeltaTab)) != cudaSuccess ||
         cudaMalloc((void**) &s.fold_bad, nrow) != cudaSuccess ||
         cudaMalloc((void**) &s.fold_chan_tabs, nrow * sizeof(DeltaChanTab)) != cudaSuccess ||

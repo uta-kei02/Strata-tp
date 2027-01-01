@@ -1,7 +1,11 @@
 # Step 8z: 機種固定をやめ、箱とモデルから自分で決めるゼロブート（汎用化 M1 / M2 / M3 確定）
 
-対象: `feat/step8z-generalized-m1` のコミット `427880934`（M1 `a25e56128` → M2 `271541b70` → M3 `427880934`）。
-stage バイナリ `aef6d554f6533a42a8b5a048ae6236f4`、出荷バイナリ `443db65350dbde071a851c9350f419be`（**本ステップでも上書きしていない**）。
+対象: `feat/step8z-generalized-m1` のコミット `427880934`（M1 `a25e56128` → M2 `271541b70` → M3 `427880934`）に
+**M3b（5070 `reserve` の 2 段契約、本コミット）**を足したもの。
+stage バイナリは M3b の `4146e11eb27a2bd5daaec678a902d385`（`logs/tmp/s8z_gen_m3_resfix_gateB.txt`）、
+出荷バイナリ `443db65350dbde071a851c9350f419be`（**本ステップでも上書きしていない**）。
+**今稼働中の 8010 は stage `aef6d554f6533a42a8b5a048ae6236f4`（M3）で起動したまま**で、`deploy` を行っていないため
+旧契約の envelope のまま（§7-3 に「要実機再確認」として残す）。
 新規 CUDA カーネル 0、リンク後 `cuobjdump -arch sm_75` の SASS md5 `c900ea9d9ceede5adeee41a814250396`（14,410,335 行）と**差分 0 行**、
 既存シンボル **3,542 不変・追加 0**（`logs/tmp/s8z_gen_m3_gateB.txt` の `GATE_B=PASS`）。
 
@@ -99,10 +103,45 @@ stage バイナリ `aef6d554f6533a42a8b5a048ae6236f4`、出荷バイナリ `443d
   （**:55-58**、`decide()` **:72**）。`FNX_L2_RESERVE_GIB` は**3 状態**（**:59-60**、`named_gib()` **:109**）:
   未設定 = `classic` の 2.0 GiB をそのまま、`auto` = 式、数値 = そのまま（`0` は「宣言なし」の意味にならない）。
 - 外部床は `FNX_L2_EXTERNAL_RESERVE_GIB`。成長ループの要求床（`--free-mib-floor 1536`）は `prod_8010_ctl.sh` の
-  `GROW_FREE_MIB_FLOOR=1536`（**:140**）から** 1.500 GiB として 1 回だけ変換**される。
+  `GROW_FREE_MIB_FLOOR=1536`（**:160**）から** 1.500 GiB として 1 回だけ変換**される。
 - 実稼働ログ（`strata-tp.log:39543` / **:41899**）:
   `fnx: l2: reserve: 1.50 GiB of 11.5 kept (driver=external, auto=1.0/10% share, external=1.50 [FNX_L2_EXTERNAL_RESERVE_GIB], FNX_L2_RESERVE_GIB=auto, ceiling=2.87)`
   → arena は M2 arm の **5.88 GiB**（`:36959`）から M3 arm で **6.50 GiB**（`:39561`）、現行稼働起動では空きを見て **7.50 GiB**（`:41901`）。
+
+#### 2.4.1 M3b: 予約を「確保した瞬間」ではなく「稼働中の約束」にする 2 段契約（`engine/src/split/src/l2_defer.hpp`）
+
+- **実測で確定した欠陥**（`logs/tmp/s8z_gen_m3_systest_report.md` §6-2）: `expert_budget_gib()` が答える
+  「free − reserve」は **arena を切った 1 瞬**の事実だった。その "後" に同じ 5070 へ載る自前確保
+  （`l2_pf.cu` run table **:949** / expert maps **:959** / 差分 fold store・basis・4 表 **:1240-:1268**、
+  `l2_dec.cu` 共有窓 **:775-:778**・card 別 expert 卓 **:824**・batch 窓 **:889-:892**・fold 窓表 **:214-:216**、
+  `l2_offload.cu` probe scratch **:3401**・verify 対 **:4321-:4322**）は 1 つも予約を見ず、
+  `cudaMalloc` が「ドライバが no と言うまで」halve する。結果: 予約 1.50 GiB 宣言（`:41899`）に対して
+  稼働後 free **1,174 MiB**（床 1,536 MiB より **362 MiB** 割れ）→ 成長ループが fail-closed で蒸留を中止。
+  内訳は `11.26 − 7.50(arena) − 2.144(slots x2) − 1.146(実測) = **0.470 GiB（481 MiB）**`。
+- **契約（`l2_defer.hpp`、host のみ・純関数）**: tier 1 は §2.4 の予約そのもの（変更なし）。tier 2 は交渉できない
+  分（fold / 卓 / decode 窓 / probe + ランタイム余白）を `demand()` **:162** で合計し、arena と stream slot の
+  envelope `envelope_after()` **:178** から先に控除する。交渉できる分（1 prompt chunk の行バッファ、
+  `alloc_rows()` が halve できる）は予約せず **`l2_pf.cu` の `TierRoom`（**:563-:584**）が床を割る ask を拒否**する。
+- **余白 `FNX_L2_DEFER_MARGIN_GIB`（既定 `auto`）**: `clamp(max(0.20, 0.02 x card), 0.20, 0.75)`（**:64-66**）。
+  cublasLt の handle・algorithm cache・graph pool など「エンジンが byte を数えるのをやめた後」に伸びる分で、
+  5070 の 481 MiB のうち名前の付いた部分以外をここが受け持つ（Gate S phase 12（`lifecycle_sim_test.cpp` の `g4_another_gpus_reserve()`）が `reserved_gib >= 481 MiB` を assert）。
+- **ログ 2 行（契約 ON のときだけ）**: `fnx: l2: reserve: two-tier contract: ...`（外部床 / 後続遅延確保の内訳 /
+  余白 / envelope 実効 / その全てが載った後に残る空き）と、`fnx: l2: reserve: settled: ...`
+  （`l2_pf.cu` setup 末尾で `cudaMemGetInfo` を読み直し、「宣言」と実測が違った方が名指しで出る）。
+- **撤退と `classic` 非影響**: `FNX_L2_DEFER_CONTRACT=0` で envelope は `budget` と同一（Gate S phase 6 と
+  3 層契約 Case 3 が assert）。`contract_on()`（**:98**）が `fnx::zero_boot()` を先看所以、`classic` は名前が
+  残っていても 1 バイトも変わらない。`FNX_L2_RESERVE_GIB` の明示数値は従来どおり尊重される。
+- 5070 実測値での数値実証（Gate S phase 12）: `budget 9.76 → envelope 9.25 GiB / 予約 0.51 GiB /
+  全 ask 着地後 1,536 MiB`、契約 OFF の再現は **1,055 MiB**（実測 1,174 MiB と同じ側に落ちる）。
+- **棚卸しの残り（予約しない物・実測サイズ付き）**: 動的入替の arm は `l2_offload.cu:1043` で stage frame を
+  `g.k` 個（`kMaxFrames = 16`、**:346**）× `fb`（= 1 expert 行を両 card で足した幅。本機 Qwen3.8 では
+  `gu_e_stride + down_e_stride` の合計 **1,086,208 B = 1.04 MiB**、`:3998-:4014` の `ly.need`）だけ買う。
+  最大でも **16.7 MiB** で、`do_verify` 側の台帳（`:1056-:1057` = `fold_cap 64 x seg_cap 4 x sizeof(Seg)`）は
+  **数 KiB**。1 prompt chunk の行バッファ（`l2_pf.cu alloc_rows()`、交渉できる分）は予約せず `TierRoom` が止める。
+  予約した named 分 **0.296 GiB** ＋ 余白 **0.23 GiB** = **0.51 GiB** は、実測の後続確保 **0.469 GiB** を
+  上回る（Gate S phase 12 の `reserved_gib >= 481 MiB` がこれを assert）。frame を予約へ足さなかったのは
+  上限が 16.7 MiB で余白の 7 % であり、arena をその分だけ削る方が L2 カバーで高く付くため（推測ではなく
+  `strata-tp.log` の arena 7.50 GiB とカバー 21.9%（`:41875`）を引いてある）。
 
 ### 2.5 汎用 L2 ワークロード保護（`engine/src/split/src/l2_dyn_shape.hpp`）
 
@@ -116,13 +155,13 @@ stage バイナリ `aef6d554f6533a42a8b5a048ae6236f4`、出荷バイナリ `443d
 
 ### 2.6 運用制御（`scripts/prod_8010_ctl.sh` / `out/run_strata_tp.sh`）
 
-- `wait_health <limit_s> [watch_pid]`（**:237**）: 第 2 引数の PID が死んだら待たずに return 1 ＋ ログ末尾表示。
+- `wait_health <limit_s> [watch_pid]`（**:258**）: 第 2 引数の PID が死んだら待たずに return 1 ＋ ログ末尾表示。
   （Step 1 実測で「11.5 s で dead なのに 900 s 待つ」を実測したバグの根治）
-- `CLASSIC_STRIP`（**:178**〜）: `GROW_KNOBS` に加え `FNX_ZB_*` / `FNX_L2_PF_*` / `FNX_L2_RESERVE_GIB` /
+- `CLASSIC_STRIP`（**:199**〜）: `GROW_KNOBS` に加え `FNX_ZB_*` / `FNX_L2_PF_*` / `FNX_L2_RESERVE_GIB` /
   `FNX_L2_DYN_SHAPE*` / `FNX_DEC_*` / `STRATA_TP_MLOCK_MAX_GIB` / `STRATA_TP_MEM_SWAP_MAX` / `STRATA_TP_CPU_PCT` 等を網羅。
 - fail-closed 配線: `autoword`（`auto` または整数）と `numauto`（`auto` または小数。`FNX_L2_RESERVE_GIB` は小数ノブなので
-  `1.5` を 66 で弾かない。**:381-382**）。不正値は **rc=66**。
-- `STRATA_TP_*` 優先継承: 短縮名が未設定なら運用者が渡した `STRATA_TP_*` を優先（`prefer_named` **:451-452** に実測根拠）。
+  `1.5` を 66 で弾かない。**:402-403**）。不正値は **rc=66**。
+- `STRATA_TP_*` 優先継承: 短縮名が未設定なら運用者が渡した `STRATA_TP_*` を優先（`prefer_named` **:477** に実測根拠）。
 
 ## 3. ノブ一覧（`auto` 契約・すべて 1 変数で撤退）
 
@@ -137,6 +176,8 @@ stage バイナリ `aef6d554f6533a42a8b5a048ae6236f4`、出荷バイナリ `443d
 | `FNX_L3_DROP_PROMOTED` | 1 | 上位階層が持った行の枠を回収 | `0` |
 | `FNX_L2_RESERVE_GIB` | `auto` | 5070 等の reserve（3 状態。未設定は `classic` の 2.0） | 数値（`0` も 0 のまま） |
 | `FNX_L2_EXTERNAL_RESERVE_GIB` | 1.500 | 成長ループ等の外部床（`GROW_FREE_MIB_FLOOR` から 1 回換算） | 数値 |
+| `FNX_L2_DEFER_CONTRACT` | 1（零ブート時） | tier 自らの後続確保を arena envelope から先に控除（§2.4.1） | `0`（envelope = budget に即復帰） |
+| `FNX_L2_DEFER_MARGIN_GIB` | `auto` | cublasLt / graph pool 等のランタイム余白（2% of card、0.20..0.75） | 数値（`0` で「名前の付いた分だけ」） |
 | `FNX_L2_DYN_SHAPE` / `_REF_TOKENS` | 1 / 2048 | 動的入替 pairs を turn 証拠で絞る（`classic` 既定 0） | `0` |
 | `STRATA_TP_CPU_PCT` / `STRATA_TP_MEM_SWAP_MAX` | `auto` / `auto` | CPU 割合（32 論理 2 枚で 75%）/ swap 上限（56 GiB 枠で 28 GiB） | 数値 |
 
@@ -144,13 +185,19 @@ stage バイナリ `aef6d554f6533a42a8b5a048ae6236f4`、出荷バイナリ `443d
 
 | ゲート | 中味 | 実行 |
 |---|---|---|
-| **Gate S-v2** | `engine/src/split/tools/lifecycle_sim_test.cpp` の **13 phase**（起動計画→実プール容量 / 未充填ウォーム / `FillArena` リング / 長文 / 短文 108・400 行切断 / `classic` 退行 / G1 切断量 / G2 空プール→種蒔き→Decode 50 窓 / G2 高競合 TSan / **G2-long（tier 側の 6,144 rows 種蒔き）** / G3 4 環境校正 / G4 8・12・16・24 GiB reserve / G4 実 picks スケール）を plain + **ASan&UBSan x3** + **TSan x3** | `bash logs/tmp/s8z_gen_m3_final_gates.sh` |
+| **Gate S-v2** | `engine/src/split/tools/lifecycle_sim_test.cpp` の **13 phase**（起動計画→実プール容量 / 未充填ウォーム / `FillArena` リング / 長文 / 短文 108・400 行切断 / `classic` 退行 / G1 切断量 / G2 空プール→種蒔き→Decode 50 窓 / G2 高競合 TSan / **G2-long（tier 側の 6,144 rows 種蒔き）** / G3 4 環境校正 / G4 8・12・16・24 GiB reserve ＋ **M3b の 2 段契約**（5070 実測 481 MiB を予約で覆う）/ G4 実 picks スケール）を plain + **ASan&UBSan x3** + **TSan x3** | `bash logs/tmp/s8z_gen_m3_resfix_gates.sh`（M3b の runner。M3 確定時点は `logs/tmp/s8z_gen_m3_final_gates.sh`） |
 | **3 層直結契約** | `prod_8010_ctl.sh --dry-run` の PLAN → **実体 `out/run_strata_tp.sh`** の `auto` 解決 → `lifecycle_sim_test --check-env`（C++ 実パーサ）を 1 気通貫で 6 ケース | `CUDA_VISIBLE_DEVICES="" python -m unittest tools.test_three_layer_contract` |
 | **Gate A** | C++ 単体 56 件（唯一の赤は既知の GPU 必須 `card_check_test`）・ASan 15 unit x3・TSan 3 unit x3・ビルド診断 0 | 上記 runner の Gate A 部 |
-| **Gate B（本則）** | stage 増分ビルド後、**リンク後**バイナリの resource 表 7,533 行 = baseline `logs/tmp/s3i_res.txt` と**差分 0 行**・シンボル 3,542 不変・SASS md5 差分 0 行 | `bash logs/tmp/s8z_gen_m3_gateB.sh` |
+| **Gate B（本則）** | stage 増分ビルド（`nice -n 19 ninja -j 2 -C build_sm75 strata-split-2`）後、**リンク後**バイナリの resource 表 7,533 行 = baseline `logs/tmp/s3i_res.txt` と**差分 0 行**・シンボル 3,542 不変・SASS md5 差分 0 行 | `bash logs/tmp/s8z_gen_m3_resfix_build.sh` → `bash logs/tmp/s8z_gen_m3_resfix_gateB.sh`（ビルド中の 8010 を止めないよう nice / j 2 固定） |
 
-最新の通過記録: `logs/tmp/s8z_gen_m3_final_gateS.txt`（`GATE_S=PASS`）、`logs/tmp/s8z_gen_m3_gateB.txt`（`GATE_B=PASS`）、
-`logs/tmp/s8z_gen_m3_final_py.txt`（Python 9 群 344 / 344 pass）。
+最新の通過記録（M3b・本コミット）: `logs/tmp/s8z_gen_m3_resfix_gateS.txt`（`GATE_S=PASS`・13 / 13 phase・
+ASan&UBSan x3 = 0 行・TSan x3 = 0 行・3 層契約 6 / 6）、`logs/tmp/s8z_gen_m3_resfix_gateA.txt`（C++ 56 件 55 pass・
+唯一の赤は GPU 必須の `card_check_test`・ビルド診断 0・ASan 15 unit x3 clean・TSan 3 unit x3 clean）、
+`logs/tmp/s8z_gen_m3_resfix_gateB.txt`（`GATE_B=PASS`・resource 表 7,533 行 0 差分・シンボル 3,542 不変・
+SASS md5 差分 0 行・stage `4146e11eb27a2bd5daaec678a902d385`）、
+`logs/tmp/s8z_gen_m3_resfix_py.txt`（Python 12 群 357 / 357 pass）。その一歩前（M3 確定時点）の記録は
+`logs/tmp/s8z_gen_m3_final_gateS.txt` / `logs/tmp/s8z_gen_m3_gateB.txt`（stage `aef6d554f6533a42a8b5a048ae6236f4`）/
+`logs/tmp/s8z_gen_m3_final_py.txt`。
 
 ## 5. 実機 A/B 実測（同一条件・計装 ON）
 
@@ -201,6 +248,8 @@ stage バイナリ `aef6d554f6533a42a8b5a048ae6236f4`、出荷バイナリ `443d
   `19350 seeded`）まで伸び、M2 臂の 11.1%（`:36878`）→ M3 A/B 臂 33.1%（`:41878`）→ 実戦長期 **66.4%** の順で温まっている。
   実戦 turn は `grow_8010.log` 末尾で **88.9〜108.4 tok/s**、エンジン `slot 0` は 209,688 / 213,888 / 216,672 token の prompt を
   20 万超のまま reuse して 81.6 / 88.1 / 97.0 tok/s（`:42411` / `:42434` / `:42458`）。全文監査は `logs/tmp/s8z_gen_m3_systest_report.md`。
+- **M3b 追加**: 同じ監査で確定した「5070 空き 1,174 MiB」は §2.4.1 の 2 段契約で根治した。この項の数値は
+  **旧契約で起動中のプロセス**（`arena 7.50 GiB`）のままで、新契約の実機観測は再起動後（§7-3）。
 
 ## 7. No-Go・既知のトレードオフ・未実測（推測で埋めない）
 
@@ -210,19 +259,21 @@ stage バイナリ `aef6d554f6533a42a8b5a048ae6236f4`、出荷バイナリ `443d
    短文 4.80 s が最良で 3.95 s になる程度。同期の臨界経路化がそれを飲み込む。将来枠（層毎同期を測った prototype）。
 2. **`.bank128`（`FNX_L4_PF_BANK`）は No-Go 継続**。NVMe に 48.8 GiB の銀行を切る生成コスト・メンテに対して
    `slot fills`（温 1.2 s）の実短縮が実証できない。
-3. **5070 の空きが成長ループの床を割っている（現測）**。`nvidia-smi` は 5070 free **1,174 MiB**（total 12,227 MiB、
-   engine が 10,490 MiB 使用）と答え、`grow_loop.log` は
+3. **5070 の空きが成長ループの床を割っていた（M3b で根治、実機再確認は再起動後）**。`nvidia-smi` は 5070 free
+   **1,174 MiB**（total 12,227 MiB）と答え、`grow_loop.log` は
    `skipped: GPU-... holds 1174 MiB free and the floor is 1536: the idle window is not big enough to distil in`
-   を繰り返す。**クラッシュではなく安全な中止**だが、`arena 7.50 GiB`（`:41901`）を取った現行起動では**アイドル窓の蒸留が回っていない**。
-   `FNX_L2_RESERVE_GIB` は arena を切るとき の床であって、arena の上の L2DEC 等が空きを減らすので、
-   「arena 規模と外部床の 2 段契約」は**未実装**（レビュー論点）。
+   を繰り返していた（**クラッシュではなく安全な中止**）。原因は §2.4.1 のとおり「予約が確保の瞬間しか見ていなかった」こと。
+   `FNX_L2_DEFER_CONTRACT=1`（grow 既定）で arena と slot の envelope が後続確保 0.51 GiB を先に控除し、
+   Gate S phase 12 が 5070 実測値で **稼働後 1,536 MiB 以上** を数値実証した。
+   **残る要観測**: 稼働中の 8010（pid 12838・`arena 7.50 GiB` の旧契約で起動済み）は再起動するまで旧Envelope のまま
+   なので、蒸留が再開することは**本ターンでは未実測**。新しい 1 行（`two-tier contract` / `settled`）の実機出力も未観測。
 4. **`L3_CAP=auto` と `MLOCK` の最適点が turn に応じて逆**。§5 の臂で Prefill と Decode の勝者が入れ替わった。
    M3 の自動解答（`lock 27.45` / `l3 9.8〜12.8`）が実戦長文でどちらへ転ぶかは**本番長期観測が必要**。
 5. **「Step 1 = 80.25 s」は本リポジトリのログで再現できない**。Step 1 の三ターン合計は
    `t1_mem_cpu_p4` で **70.25 s**（`logs/tmp/s8z_tier1_bench.txt:37-39`）、`t1_mem_cpu_p6` で **64.47 s**（`:149-151`）。
    80.25 s という数値はどの arm 総和にも一致しないので、§5 の表には入れていない（**要確認**）。
-6. `prod_8010_ctl.sh:30` のコメントは `L3_CAP_MIB` の grow 既定を「8192 MiB」と残す（実既定は `auto`、**:530**）。
-   動作には影響しないが**次ターンで直す注記**。
+6. `prod_8010_ctl.sh:30` の古い既定コメント（`L3_CAP_MIB` を「8192 MiB / 1 カード」と書いていた行）は M3b で
+   実既定（`auto` = Planner の解、代入行 **:551**）へ更新した。
 
 ## 8. 版历史
 
@@ -232,3 +283,4 @@ stage バイナリ `aef6d554f6533a42a8b5a048ae6236f4`、出荷バイナリ `443d
 | M2 `271541b70` | 2027-01-01 | Planner 実接続・2 段 `plan_lock`・`FillArena`・ランチャー `auto`。Bug A（MiB/GiB）と Bug B（host stage SIGSEGV）を根治、Gate S を新設 |
 | M3 `427880934` | 2027-01-01 | 柱 1 No-Go 判定・両 tier への `seed_if_room`・`kPlanCacheKeepGiB=10.5` と `plan_cpu_share()`・`l2_reserve.hpp` / `l2_dyn_shape.hpp`・TSan race 根治・Gate S-v2（13 phase + 3 層契約） |
 | docs（本節） | 2027-01-01 | 確定仕様・実測・No-Go を本ファイルへ集約。README へ要約と参照を追加。稼働中の実戦システムテスト観測は `logs/tmp/s8z_gen_m3_systest_report.md` |
+| M3b（本節） | 2027-01-01 | 5070 の `reserve` 2 段契約（`l2_defer.hpp` / `TierRoom` / `FNX_L2_DEFER_MARGIN_GIB`）、Gate S phase 12 拡張（481 MiB の実測内訳で `free >= 1,536 MiB` を数値実証）、`prod_8010_ctl.sh:30` の既定コメント是正、3 層契約 Case 1/3 へ 2 ノブ追加 |

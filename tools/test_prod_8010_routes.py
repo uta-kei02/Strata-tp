@@ -43,7 +43,7 @@ DEPLOY = os.path.join(SCRIPTS, "deploy_prod_8010_grow.sh")
 CTL = os.path.join(SCRIPTS, "prod_8010_ctl.sh")
 
 STAGE_BIN = os.path.join(WORK, "logs", "tmp", "gatec_step1", "stage_strata", "engine", "strata-split-2-sm75")
-STAGE_MD5 = "aef6d554f6533a42a8b5a048ae6236f4"                   # logs/tmp/s8z_gen_m3_gateB.txt（Step 8z 汎用化 M3 の host 側だけ。SASS 0 行差分）
+STAGE_MD5 = "4146e11eb27a2bd5daaec678a902d385"                   # logs/tmp/s8z_gen_m3_resfix_gateB.txt（Step 8z 汎用化 M3b の host 側だけ。SASS 0 行差分）
 GROW_DEFAULT_KNOBS = {"FNX_ZERO_BOOT_HYDRATE_ROWS": "1024",
                       # The bound stopped being a measured number and became a measured machine: cold_budget_mib()
                       # (src/zero_boot.hpp:198-221) answers unset / empty / "auto" with the host RAM planner's own
@@ -1239,6 +1239,61 @@ class ControllerPlanTestCase(unittest.TestCase):
         for eng in ("FNX_ZB_PF_SEED", "FNX_L3_DROP_PROMOTED", "FNX_L2_DYN_SHAPE", "FNX_L2_DYN_MIN_GAIN_PT",
                     "FNX_L2_DYN_SHAPE_REF_TOKENS", "FNX_L2_RESERVE_GIB", "FNX_L2_EXTERNAL_RESERVE_GIB",
                     "STRATA_TP_CPU_PCT"):
+            self.assertIn("-u %s" % eng, classic_plan, "classic inherits %s\n%s" % (eng, classic_plan))
+            self.assertNotIn("%s=" % eng, classic_plan, "classic is still being told %s\n%s" % (eng, classic_plan))
+
+    def test_the_tier_reserves_its_own_later_asks_before_it_cuts_the_arena(self):
+        """Step 8z M3b: a reservation is a promise for the life of the process, not one printed moment.
+
+        The 8010 printed `reserve 1.50 GiB` (grow_state_8010/strata-tp.log:41899), took `arena 7.50 GiB ... slots
+        1098 MiB x2` (:41901) and then, AFTER that line, bought its own run table (l2_pf.cu:949), its expert maps
+        (:959), its difference fold (:1240-:1268), its decode windows (l2_dec.cu:775-:778 / :889-:892) and a probe
+        scratch (l2_offload.cu:3401). nvidia-smi later read 1,174 MiB free -- 362 MiB under the 1,536 MiB floor
+        this file derives FNX_L2_EXTERNAL_RESERVE_GIB from, so tools/l8b2_idle_loop.py stopped distilling
+        (logs/tmp/s8z_gen_m3_systest_report.md sec.6-2). FNX_L2_DEFER_CONTRACT=1 holds those asks out of the
+        arena's envelope; FNX_L2_DEFER_MARGIN_GIB is the runtime's share (cublasLt, its algorithm cache, the graph
+        pools). Classic runs neither: src/l2_defer.hpp's contract_on() is false without FNX_ZERO_BOOT.
+        """
+        def plan_of(out):
+            return [one for one in out.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+
+        plain = self.ctl("start", "zeroboot-grow", "--dry-run")
+        self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+        self.assertIn("FNX_L2_DEFER_CONTRACT=1", plan_of(plain.stdout),
+                      "a grow boot that does not reserve its own later asks is the boot that measured 1,174 MiB")
+
+        off = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L2_DEFER_CONTRACT": "0"})
+        self.assertEqual(off.returncode, 0, off.stdout + off.stderr)
+        off_plan = plan_of(off.stdout)
+        self.assertIn("FNX_L2_DEFER_CONTRACT=0", off_plan, "the one-second retreat did not reach the boot\n%s" % off_plan)
+        self.assertNotIn("FNX_L2_DEFER_CONTRACT=1", off_plan)
+
+        margin = self.ctl("start", "zeroboot-grow", "--dry-run",
+                          extra={"L2_DEFER_MARGIN_GIB": "auto", "L2_DEFER_CONTRACT": "1"})
+        self.assertEqual(margin.returncode, 0, margin.stdout + margin.stderr)
+        self.assertIn("FNX_L2_DEFER_MARGIN_GIB=auto", plan_of(margin.stdout),
+                      "the runtime margin is a formula on the card, and the word has to reach the engine")
+        half = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L2_DEFER_MARGIN_GIB": "0.5"})
+        self.assertEqual(half.returncode, 0, half.stdout + half.stderr)
+        self.assertIn("FNX_L2_DEFER_MARGIN_GIB=0.5", plan_of(half.stdout),
+                      "a decimal margin is a legitimate declaration (numauto, like the reservation itself)")
+
+        for garbage in ("2", "auto", "lots", "-1"):
+            bad = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L2_DEFER_CONTRACT": garbage})
+            self.assertEqual(bad.returncode, 66, "a bit knob took L2_DEFER_CONTRACT=%r\n%s" % (garbage, bad.stdout + bad.stderr))
+            self.assertIn("L2_DEFER_CONTRACT", bad.stdout + bad.stderr)
+        for garbage in ("auto2", "9", "0.5.5", "-0.5"):
+            bad = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L2_DEFER_MARGIN_GIB": garbage})
+            self.assertEqual(bad.returncode, 66, "the margin took %r\n%s" % (garbage, bad.stdout + bad.stderr))
+            self.assertIn("L2_DEFER_MARGIN_GIB", bad.stdout + bad.stderr)
+
+        # classic never learned about a second tier, and an inherited name would still change nothing in the engine --
+        # contract_on() refuses it -- but a leak here is how a stripped boot starts carrying grow's arithmetic
+        classic = self.ctl("start", "classic", "--dry-run", extra={"FNX_L2_DEFER_CONTRACT": "1",
+                                                                  "FNX_L2_DEFER_MARGIN_GIB": "0.5"})
+        self.assertEqual(classic.returncode, 0, classic.stdout + classic.stderr)
+        classic_plan = [one for one in classic.stdout.splitlines() if "run_strata_prod_8010.sh" in one][0]
+        for eng in ("FNX_L2_DEFER_CONTRACT", "FNX_L2_DEFER_MARGIN_GIB"):
             self.assertIn("-u %s" % eng, classic_plan, "classic inherits %s\n%s" % (eng, classic_plan))
             self.assertNotIn("%s=" % eng, classic_plan, "classic is still being told %s\n%s" % (eng, classic_plan))
 

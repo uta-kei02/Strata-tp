@@ -175,7 +175,7 @@ class ThreeLayerContractTestCase(unittest.TestCase):
         return resolved, got.stdout
 
     # ---- layer 3 ---------------------------------------------------------------------------------------------
-    def engine(self, resolved, inject=True, drop=(), extra_sim=None, base=None):
+    def engine(self, resolved, inject=True, drop=(), extra_sim=None, base=None, extra_env=None):
         """Hand the launcher's answer to the engine's own parsers.
 
         An EMPTY PLANEVT value is the launcher saying "nobody named this knob", and fnx::env_* treats an empty
@@ -208,6 +208,10 @@ class ThreeLayerContractTestCase(unittest.TestCase):
                 env.pop(name, None)
         if extra_sim:
             env.update({one: str(val) for one, val in extra_sim.items() if str(val) != ""})
+        # an engine-side name the launcher only passes through (FNX_L2_DEFER_MARGIN_GIB, FNX_L2_RESERVE_GIB ...):
+        # layer 1 puts it in the plan, layer 2 never resolves it, layer 3 must read exactly what was written
+        if extra_env:
+            env.update({one: str(val) for one, val in extra_env.items() if str(val) != ""})
         got = routes.run([self.sim, "--check-env"], env=env, timeout=300)
         self.assertEqual(got.returncode, 0, "layer 3 failed: %s\n%s" % (got.stdout, got.stderr))
         lines = [one for one in got.stdout.splitlines() if one.startswith("S8ZENV ")]
@@ -244,9 +248,21 @@ class ThreeLayerContractTestCase(unittest.TestCase):
         planned = dict(one.split("=", 1) for one in pairs)
         self.assertEqual(self.build_warnings, "", "layer 3 built with warnings:\n%s" % self.build_warnings)
         # layer 1 -> layer 2: the plan's words are the launcher's words
+        # The first five are names the launcher RESOLVES, so they come back as PLANEVT lines
+        # (out/run_strata_tp.sh:1092's list). FNX_L2_DEFER_CONTRACT is NOT one of them: like every FNX_L2_* name it
+        # is a pass-through, and a launcher export would only duplicate what layer 1 already put in the environment
+        # -- and the launcher keeps its own classic default (run_strata_tp.sh:131 exports FNX_L2_RESERVE_GIB=2.0),
+        # so printing the resolved name here would grade a boot the boot is not. The layer-1 assertion below plus
+        # the layer-3 answer (l2_defer_contract=1) is the contract for that one.
         for name, value in (("FNX_ZERO_BOOT", "1"), ("FNX_L3_CAP_MIB", "auto"), ("FNX_L2_PF_MIN_ROWS", "auto"),
-                            ("FNX_ZB_FILL_SCRATCH", "1"), ("FNX_ZB_FILL_SCRATCH_MIB", "auto")):
+                            ("FNX_ZB_FILL_SCRATCH", "1"), ("FNX_ZB_FILL_SCRATCH_MIB", "auto"),
+                            ("FNX_L2_DEFER_CONTRACT", "1")):
             self.assertEqual(planned.get(name), value, "layer 1 never planned %s=%s" % (name, value))
+            if name == "FNX_L2_DEFER_CONTRACT":
+                self.assertNotIn(name, resolved,
+                                 "layer 2 now resolves %s, and its own default would stand in for the plan's value"
+                                 % name)
+                continue
             self.assertEqual(resolved.get(name), value, "layer 2 lost %s=%s" % (name, value))
         # layer 2 -> layer 3: the engine read them, and its answer is a pool the engine can actually use
         self.assertEqual(answer["zero_boot"], "1")
@@ -254,6 +270,13 @@ class ThreeLayerContractTestCase(unittest.TestCase):
         self.assertEqual(answer["gate_mode"], "auto")
         self.assertEqual(answer["fill_scratch"], "1")
         self.assertEqual(answer["cut_host"], "1", "the host cut road is the answer to Bug B; it has to be ON")
+        # Step 8z M3b: a grow boot runs the SECOND tier of its own reservation by default, and the runtime margin is
+        # the card's own 2 % (l2_defer.hpp::margin_gib), not a constant
+        self.assertEqual(answer["l2_defer_contract"], "1",
+                         "the tier did not reserve its own later asks: the 8010's boot spent 481 MiB after printing"
+                         " a 1.50 GiB reservation and the growth loop stopped distilling\n%s" % answer)
+        self.assertAlmostEqual(float(answer["l2_defer_margin_gib"]), 0.24, places=3,
+                               msg="the runtime margin for a 12 GiB card is 2 %% of it: %s" % answer)
         self.assertEqual(answer["pool_too_small"], "0")
         self.assertEqual(answer["pool_no_pool"], "0")
         # 8 GiB, not 10: Step 8z M3 column 3 rebands the pool on purpose. The v3 A/B's Case 1 arm took a 14.4 GiB
@@ -336,6 +359,10 @@ class ThreeLayerContractTestCase(unittest.TestCase):
         self.assertEqual(answer["zero_boot"], "0")
         self.assertEqual(answer["gate_mode"], "off", "a classic boot must not carry the short-pass gate")
         self.assertEqual(answer["fill_scratch"], "0", "the fill scratch is a zero-boot road only")
+        # Step 8z M3b: the second tier is a zero-boot road too. Even a LEAKED FNX_L2_DEFER_CONTRACT=1 would not arm
+        # it (contract_on() asks fnx::zero_boot() first), and the strip list is what keeps the name out of the log.
+        self.assertEqual(answer["l2_defer_contract"], "0",
+                         "a stripped environment ran the two-tier contract under classic: %s" % answer)
         # review 3: FNX_L2_DYN_SHAPE's default IS the boot, so a stripped environment must reach the engine as OFF --
         # a classic re-lay keeps the full ask and never stands down (l2_dyn_shape.hpp::shape_on).
         self.assertEqual(answer["dyn_shape"], "0",
@@ -433,6 +460,13 @@ class ThreeLayerContractTestCase(unittest.TestCase):
                                msg="the tier kept %s GiB on a 12 GiB card while the loop asks for 1.5: %s"
                                    % (answer["l2_reserve_gib"], answer))
         self.assertEqual(answer["l2_reserve_over_ceiling"], "0", "1.5 GiB of a 12 GiB card is inside the ceiling")
+        # M3b's margin: the word answers 2 % of THIS card, and a named number replaces the formula whole
+        named_margin = self.engine(resolved, extra_sim={"S8Z_SIM_GPU_TOTAL_GIB": "24"}, base=pairs)
+        self.assertAlmostEqual(float(named_margin["l2_defer_margin_gib"]), 0.48, places=3,
+                               msg="a 24 GiB card wants 2 %% of itself, not a constant: %s" % named_margin)
+        fixed = self.engine(resolved, extra_env={"FNX_L2_DEFER_MARGIN_GIB": "1.25"}, base=pairs)
+        self.assertAlmostEqual(float(fixed["l2_defer_margin_gib"]), 1.25, places=3,
+                               msg="an operator's margin is his own number: %s" % fixed)
         # and the ceiling says no out loud when somebody asks a 12 GiB card for more than a quarter of it
         tight = self.engine(resolved, extra_sim={"S8Z_SIM_GPU_TOTAL_GIB": "8", "FNX_L2_EXTERNAL_RESERVE_GIB": "6.0"},
                           base=pairs)

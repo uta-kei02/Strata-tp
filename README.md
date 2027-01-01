@@ -343,11 +343,12 @@ page-cache reclaim, which is 75% of 32 logical CPUs here (`:877`).
 | `FNX_ZB_FILL_SCRATCH` | hydrate and refill write into a per-card pinned ring with a documented DMA lifetime, not into the pool (`engine/src/split/src/fill_arena.hpp`, `engine.cu:1663` / `:1820`) |
 | `FNX_ZB_PF_SEED`, `FNX_L3_DROP_PROMOTED` | rows already cut from the file seed the pool in a free slot - never by eviction (`engine/src/split/src/l3_pool.hpp:468`) - and frames a higher tier now holds come back without ever releasing a pinned seat (`:549`) |
 | `FNX_L2_RESERVE_GIB`, `FNX_L2_EXTERNAL_RESERVE_GIB` | one formula for a tier card's reservation: unset keeps `classic`'s 2.0 GiB, `auto` asks `clamp(max(1.0, 10 %, external), 0.5, 25 %)`, a number means that number (`engine/src/split/src/l2_reserve.hpp:55-96`) |
+| `FNX_L2_DEFER_CONTRACT`, `FNX_L2_DEFER_MARGIN_GIB` | a reservation is a promise for the life of the process, not the moment it was printed: the tier holds its own later asks (fold, expert tables, decode windows, probe) out of its arena's envelope, bounds a chunk it can shrink, and keeps a runtime margin of `clamp(max(0.20, 2 %), 0.20, 0.75)` GiB (`engine/src/split/src/l2_defer.hpp:162`, `src/split/src/l2_pf.cu:563`) |
 | `FNX_L2_DYN_SHAPE` | the re-lay is sized by the turn: `ref_picks = ref_tokens x TOPK x NL`, so a 70-token turn asks 57 of 256 pairs and a long turn asks the full 256 (`engine/src/split/src/l2_dyn_shape.hpp:106`, `:135`) |
 
 | Gate | What was measured |
 |---|---|
-| Gate S-v2 (desk, `CUDA_VISIBLE_DEVICES=""`) | `engine/src/split/tools/lifecycle_sim_test.cpp`: **13 / 13 phases** - boot plan to real pool sizes on four boxes, a cold-start warm pass not bypassed, the ring byte-exact at `slots=1`, a 6,144-row streaming pass, a 69-row bypass writing 108 and 400 rows, `classic` unchanged, cut volumes and bounds, empty pool to seeded pool to 50 decode windows, the tier's own seeding, four-box calibration, 8 / 12 / 16 / 24 GiB tier cards, and the re-lay at the real picks scale - plain plus **ASan+UBSan x3** and **TSan x3** all clean, and the **three-layer contract** (`prod_8010_ctl.sh --dry-run` through the real `out/run_strata_tp.sh` into the C++ parsers) **6 / 6** |
+| Gate S-v2 (desk, `CUDA_VISIBLE_DEVICES=""`) | `engine/src/split/tools/lifecycle_sim_test.cpp`: **13 / 13 phases** - boot plan to real pool sizes on four boxes, a cold-start warm pass not bypassed, the ring byte-exact at `slots=1`, a 6,144-row streaming pass, a 69-row bypass writing 108 and 400 rows, `classic` unchanged, cut volumes and bounds, empty pool to seeded pool to 50 decode windows, the tier's own seeding, four-box calibration, 8 / 12 / 16 / 24 GiB tier cards with the tier's own later asks subtracted (the 5070's measured 481 MiB), and the re-lay at the real picks scale - plain plus **ASan+UBSan x3** and **TSan x3** all clean, and the **three-layer contract** (`prod_8010_ctl.sh --dry-run` through the real `out/run_strata_tp.sh` into the C++ parsers) **6 / 6** |
 | Gate A (desk) | 56 C++ units, **55 pass** (`card_check_test` alone needs a card), build diagnostics **0**; ASan 15 units x3 and TSan 3 units x3 clean |
 | Gate B (linked stage) | incremental `build_sm75` rc=0, resource table **0 diff lines**, 3,542 symbols unchanged and added 0, SASS md5 **0 diff lines**; shipping binary `443db65350dbde071a851c9350f419be` untouched |
 
@@ -365,6 +366,15 @@ page-cache reclaim, which is 75% of 32 logical CPUs here (`:877`).
 Figures: `logs/tmp/s8z_gen_m1m2_live_ab_v3.txt` (M2), `logs/tmp/s8z_gen_m3_live_ab.txt` (M3) and the production
 `grow_state_8010/strata-tp.log` blocks they name (`:35144` and `:40341` and so on). `answered zero` is **0** in
 both M3 boots, and no `SIGSEGV` / `abort` / `watchdog` line exists anywhere in that log (42,181 lines at the time of reading).
+
+The live box then caught one more seam. The boot printed `reserve 1.50 GiB` and took `arena 7.50 GiB ... slots
+1098 MiB x2`, and everything the tier wires *after* that line asked the same card without looking at it - so a
+session later `nvidia-smi` read **1,174 MiB** free, 362 MiB under the floor the growth loop will not distil below
+(`docs/step8z_generalized_tier_autotuning.md` sec. 2.4.1). `FNX_L2_DEFER_CONTRACT=1` is now a grow default: the
+envelope is cut after the tier's own later asks are held back, a chunk that would cross the floor answers smaller
+instead of eating it, and the boot prints `two-tier contract` and `settled` so a promise and a measurement can be
+compared instead of inferred. On the 5070's own numbers Gate S proves **1,536 MiB still free** after every ask
+lands, where the old arithmetic answers 1,055 MiB.
 
 Two things were measured to death rather than shipped. Cutting only the experts the router picked cannot be done
 from the host: the picks live on the device (`p.topi`, written at `engine/src/split/src/prefill.cu:2641`) while

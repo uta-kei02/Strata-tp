@@ -38,8 +38,9 @@
 //   10  G2-long  a 6,144-row do_stream pass: the TIER's own slot fills plant both cards' pools (l2_pf.cu:2855-2856),
 //       the first decode is answered from them, and a row already in a pool is never read from the file twice
 //   11  G3  the pool's bound and the CPU share, calibrated for four boxes and for this one (32 logical CPUs)
-//   12  G4  8 / 12 / 16 / 24 GiB tier cards against the growth loop's free floor, and FNX_L2_RESERVE_GIB's three
-//       states (unset / auto / a number) with classic keeping the old 2.0 GiB
+//   12  G4  8 / 12 / 16 / 24 GiB tier cards against the growth loop's free floor, FNX_L2_RESERVE_GIB's three
+//       states (unset / auto / a number) with classic keeping the old 2.0 GiB, and Step 8z M3b's SECOND tier: the
+//       same reservation still standing after this tier's own later asks land (the 5070's measured 481 MiB)
 //   13  G4  the re-lay at the REAL picks scale: 33,600 / 221,000 / 8,451,000 picks at 48 layers x top-10, another
 //       model's 32 x 6 scale, and FNX_L2_DYN_SHAPE=0 answering the named pairs for every turn
 //
@@ -54,6 +55,8 @@
 #include "../src/l2_offload.hpp"
 #include "../src/l2_pf_min_rows.hpp"
 #include "../src/l2_reserve.hpp"
+#include "../src/l2_defer.hpp"      // Step 8z M3b: the tier's own later asks, priced by the same header the engine cuts its envelope with
+#include "../src/delta_fold.hpp"    // ... and FNX_PF_DELTA_FOLD_MIB, the knob that says how big a fold may be
 #include "../src/zero_boot.hpp"
 
 #include <atomic>
@@ -1398,6 +1401,82 @@ void g4_another_gpus_reserve() {
     check(!fnx::l2res::line(12.0, 1.5, 0.0).empty(), "and the boot prints the number with its driver");
     check(fnx::l2res::gib_from_mib(1536) == 1.5, "the growth loop's 1,536 MiB floor is 1.5 GiB, exactly -- the number"
                                                  " scripts/prod_8010_ctl.sh derives FNX_L2_EXTERNAL_RESERVE_GIB from");
+
+    // ---- Step 8z M3b: the SAME reservation, still standing AFTER this tier's own later asks have landed.
+    //
+    // 8010 実測（logs/tmp/s8z_gen_m3_systest_report.md sec.6-2, grow_state_8010/strata-tp.log:41899 / :41901、
+    // grow_8010.run.json の env）:
+    //   reserve 1.50 GiB (driver=external, ceiling=2.87)   arena 7.50 GiB (free 11.26, cap 8.00), slots 1098 MiB x2
+    //   FNX_VRAM_PCT=100 / FNX_PF_DELTA_FOLD_MIB=256 / FNX_L2_DEC_BATCH=1 / FNX_PF_ROWS=1024
+    //   -> 11.26 - (7.50 + 2.144) = 1.616 GiB が「予約として残っているはず」の額。稼働後の実空きは 1,174 MiB
+    //      = 1.146 GiB なので、tier は予約が印字された "後" に 0.469 GiB (481 MiB) を自分自身へ使った。
+    //      床 1,536 MiB を 362 MiB 割ったので l8b2_idle_loop.py は蒸留を fail-closed で止めた（grow_loop.log）。
+    //
+    // Every byte below comes from production: expert_budget_gib (tp_opt.hpp:67), l2defer::demand /
+    // envelope_after / free_after_envelope / overdrawn, and the fold / table / decode sums l2_pf.cu:1101-:1112 and
+    // l2_dec.cu's deferred_bytes call through. Nothing here re-derives a formula.
+    const std::size_t nrow = (std::size_t) NL * (std::size_t) NEXP;
+    setenv("FNX_PF_DELTA_FOLD_MIB", "256", 1);   // the live grow value; mib_cap() reads the knob once, phase 12 is the only reader here
+    const std::size_t fold_b = fnx::l2defer::fold_bytes(fnx::deltafold::mib_cap(), nrow);
+    const std::size_t tables_b = fnx::l2defer::table_bytes(nrow, 2, 4);   // NCARD=2, PF_PIPE_MAX=4 (l2_pf.cu:50)
+    // one decode window as l2_dec.cu:775-:778 asks it; the blob / xq / job-mirror structs are KB-scale next to these
+    // MiB and are priced by l2_dec.cu itself, so this fixture hands them in as 0 and the sum stays a lower bound
+    const std::size_t w_rows = (std::size_t) MAXT * (std::size_t) TOPK;   // ROWS = 160
+    const std::size_t dec_b = fnx::l2defer::dec_bytes(0, 0, w_rows, 4096, 5120, nrow, 2, true, 0, false);
+    const std::size_t misc_b = (1u << 20) + 16 + 16;   // l2_offload.cu's own probe floor and its verify pair
+    std::printf("    G4 defer: fold %.1f MiB + tables %.1f MiB + decode window %.1f MiB + probe %.2f MiB\n",
+                (double) fold_b / 1048576.0, (double) tables_b / 1048576.0, (double) dec_b / 1048576.0,
+                (double) misc_b / 1048576.0);
+
+    for (double t : totals) {
+        for (double x : externals) {
+            const double reserve = fnx::l2res::decide(t, x, 0.0).gib;
+            const double free = t * 0.6;   // what a boot that has loaded the model still has
+            const double budget = tpopt::expert_budget_gib(t, free, reserve);
+            if (budget <= 0.0) continue;
+            const fnx::l2defer::Demand d = fnx::l2defer::demand(t, fold_b, tables_b, dec_b, misc_b, 0, false);
+            const bool drew = fnx::l2defer::overdrawn(budget, d, true);
+            const double env = fnx::l2defer::envelope_after(budget, d, true);
+            const double left = fnx::l2defer::free_after_envelope(free, env, d);
+            std::printf("    G4 contract: %.0f GiB card / %.1f GiB outside -> budget %.2f, envelope %.2f, kept after"
+                        " its own asks %.2f GiB (%.0f MiB)%s\n", t, x, budget, env, left, left * 1024.0,
+                        drew ? ", OVERDRAWN: 2.00 GiB of envelope keeps the tier alive" : "");
+            check(env <= budget + 1e-9, "the envelope never grows by asking");
+            check(fnx::l2defer::envelope_after(budget, d, false) == budget,
+                  "FNX_L2_DEFER_CONTRACT=0 is a byte-for-byte retreat: the envelope is the budget again");
+            check(!drew || env >= fnx::l2defer::kMinEnvelopeGib - 1e-9,
+                  "a card that cannot pay both keeps the 2.00 GiB arena floor the tier needs to exist at all");
+            check(drew || left + 1e-9 >= (x > reserve ? x : reserve) || x > 0.25 * t,
+                  "and unless the card is overdrawn, the outside holder still gets its floor after the tier's"
+                  " own asks land");
+            check(!fnx::l2defer::line(t, free, reserve, budget, env, d, drew).empty(),
+                  "and the boot prints the whole arithmetic once, including what is still free");
+        }
+    }
+
+    // 5070 の 1 台、実測の数字そのまま（契約 ON と OFF を同じ入力で並べて走る）
+    setenv("FNX_VRAM_PCT", "100", 1);   // grow_8010.run.json: FNX_VRAM_PCT=100 / STRATA_TP_VRAM_PCT=100
+    const double g_total = 11.5, g_free = 11.26, g_reserve = fnx::l2res::decide(11.5, 1.5, 0.0).gib;
+    check(g_reserve == 1.5, "the 5070's reservation is 1.50 GiB from the external floor alone, as :41899 printed");
+    const double g_budget = tpopt::expert_budget_gib(g_total, g_free, g_reserve);
+    const fnx::l2defer::Demand g_demand = fnx::l2defer::demand(g_total, fold_b, tables_b, dec_b, misc_b, 0, false);
+    const double g_env = fnx::l2defer::envelope_after(g_budget, g_demand, true);
+    const double g_left = fnx::l2defer::free_after_envelope(g_free, g_env, g_demand);
+    const double measured_overrun = 481.0 / 1024.0;   // 481 MiB, from the boot's own two lines and nvidia-smi's 1,174
+    std::printf("    G4 5070: budget %.2f -> envelope %.2f GiB, reserved %.2f GiB, free after everything %.2f GiB"
+                " (%.0f MiB); the boot actually spent %.3f GiB after its reservation\n", g_budget, g_env,
+                g_demand.reserved_gib, g_left, g_left * 1024.0, measured_overrun);
+    check(g_demand.reserved_gib + 1e-9 >= measured_overrun,
+          "the named later asks plus the runtime margin cover what the 8010 really spent after it printed its"
+          " reservation (481 MiB)");
+    check(g_left * 1024.0 >= 1536.0, "and with the contract on the 5070 still has >= 1,536 MiB free once every ask"
+                                     " this tier makes has landed -- the growth loop's own floor");
+    // the same boot without the contract: the arena and its slots take the whole budget, the 481 MiB lands on top
+    const double old_left = g_free - g_budget - measured_overrun;
+    std::printf("    G4 5070 retreat replay: contract off leaves %.0f MiB -- below the floor, which is the bug\n",
+                old_left * 1024.0);
+    check(old_left < 1.5, "with FNX_L2_DEFER_CONTRACT=0 the measured overrun eats the floor, as it did in the field");
+    unsetenv("FNX_VRAM_PCT");
 }
 
 // The picks scale the REAL box runs on (review 2). A look's counter sums the cards'
@@ -1541,6 +1620,19 @@ void phase_6_classic_moves_nothing() {
     check(fnx::l2res::word_is_auto("auto") && fnx::l2res::word_is_auto("AUTO"), "\"auto\" is the word, in either case");
     check(!fnx::l2res::word_is_auto("auto2") && !fnx::l2res::word_is_auto("0"),
           "and 0 is not a spelling of auto -- an operator's 0 stays an operator's 0");
+
+    // ---- Step 8z M3b: the SECOND tier is a zero-boot thing. A stripped environment (what `switch classic` and the
+    // automatic fallback both produce, and what this desk process runs with) has no FNX_ZERO_BOOT, so contract_on()
+    // answers false whatever FNX_L2_DEFER_CONTRACT itself says -- the envelope, the bytes and the two new log lines
+    // are what every build before M3b had.
+    unsetenv("FNX_L2_DEFER_CONTRACT");
+    check(!fnx::l2defer::contract_on(), "classic, with FNX_L2_DEFER_CONTRACT unset, runs no contract at all");
+    setenv("FNX_L2_DEFER_CONTRACT", "1", 1);
+    check(!fnx::l2defer::contract_on(),
+          "and classic does not run it even when the name is left in the environment -- zero boot owns that door");
+    unsetenv("FNX_L2_DEFER_CONTRACT");
+    check(fnx::l2defer::envelope_after(9.76, fnx::l2defer::demand(12.0, 0, 0, 0, 0), false) == 9.76,
+          "with the contract off the envelope is the budget, byte for byte, whatever the demand was");
 }
 
 }  // namespace
@@ -1675,7 +1767,7 @@ void check_env_mode() {
                 " l2_reserve_over_ceiling=%d"
                 " dyn_shape=%d dyn_named_pairs=%zu dyn_floor_picks=%llu dyn_ref_tokens=%lld dyn_ref_picks=%llu"
                 " dyn_picks=%llu dyn_pairs=%zu"
-                " zb_pf_seed=%d l3_drop_promoted=%d\n",
+                " zb_pf_seed=%d l3_drop_promoted=%d l2_defer_contract=%d l2_defer_margin_gib=%.4f\n",
                 zb ? 1 : 0, fnx::seat::zb_pf_direct() ? 1 : 0, fnx::seat::zb_pf_cut_host() ? 1 : 0, scratch_on,
                 scratch_mib, slots, gate_mode, gate.rows, gate.frozen ? 1 : 0, p_cold, raw_env("FNX_L3_CAP_MIB"),
                 cap_mib, cap_mib * (unsigned long long) plan.ncard, sizing.pools * plan.ncard, sizing.cap_bytes,
@@ -1688,7 +1780,8 @@ void check_env_mode() {
                 classic_keeps ? "classic-keeps-number" : fnx::l2res::named_word(named_reserve), kept_reserve,
                 (classic_keeps ? false : res.external_over_ceiling) ? 1 : 0, fnx::l2dyn::shape_on() ? 1 : 0, dyn_named,
                 dyn_floor, dyn_ref_tokens, dyn_basis, dyn_picks, dyn_pairs, fnx::seat::zb_pf_seed() ? 1 : 0,
-                fnx::seat::l3_drop_promoted() ? 1 : 0);
+                fnx::seat::l3_drop_promoted() ? 1 : 0, fnx::l2defer::contract_on() ? 1 : 0,
+                fnx::l2defer::margin_gib(gpu_total));
     std::printf("S8ZPLAN %s\n", fnx::mem::plan_line(plan).c_str());
     if (cfg.mode == fnx::l2pf::kGateAuto && !gate.frozen) std::printf("S8ZGATE %s\n", fnx::l2pf::wait_line(cfg, p_cold).c_str());
 }

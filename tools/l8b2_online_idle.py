@@ -76,7 +76,7 @@ import l8b2_pilot as pilot        # noqa: E402  (http / solver / tap / ledger he
 # src/l2_relay_undo.hpp's held_by_a_first_tier_seat, src/l2_offload.cu's l1_plan. Host side only -- Gate B again 0
 # diff lines against logs/tmp/s3i_res.txt, 3,542 symbols unchanged, added 0, and the sm_75 device SASS byte for byte
 # what it was (logs/tmp/s8z_b1b4_gateB.txt).  The shipping binary is 443db..., and this cycle never copies anything over it.
-STAGE_MD5_WANTED = "aef6d554f6533a42a8b5a048ae6236f4"   # Gate B of the Step 8z generalized M3 turn (logs/tmp/s8z_gen_m3_gateB.txt)
+STAGE_MD5_WANTED = "4146e11eb27a2bd5daaec678a902d385"   # Gate B of the Step 8z generalized M3b turn (logs/tmp/s8z_gen_m3_resfix_gateB.txt)
 SHIP_MD5_WANTED = "443db65350dbde071a851c9350f419be"
 DEFAULT_SEATS = "24:370"
 CODING_SET = os.path.join(HERE, "l8_bench_coding.jsonl")

@@ -3,6 +3,7 @@
 #include "l2_offload.hpp"
 #include "l2_reserve.hpp"   // Step 8z M3 column 4: one formula for the tier's free-memory reservation
 #include "l2_dyn_shape.hpp"     // Step 8z M3 column 4: how big one re-lay may be, given the evidence one look has
+#include "l2_defer.hpp"        // Step 8z M3b: this tier's OWN later asks, so its reservation is a promise and not a moment
 
 #include "model.hpp"
 #include "expert_fill.hpp"
@@ -219,6 +220,44 @@ size_t stage_envelope(double budget, double cap_gib, const std::vector<size_t>& 
         arena_gib = a;
     }
     return slot;
+}
+
+// Step 8z M3b (src/l2_defer.hpp): tier 2 of the reservation contract. expert_budget_gib() answers "free, minus the
+// reservation" -- a true statement about ONE MOMENT, printed as if it held for the life of the process. Everything
+// this tier wires after that moment asked the same card without ever looking at it:
+//   * l2_pf.cu's run table (:949) and its NCARD x 2 x PF_PIPE_MAX expert maps (:959), the difference fold's store,
+//     basis and four entry tables (:1240-:1268), and one prompt chunk's row buffers in alloc_rows() (:589-:640);
+//   * l2_dec.cu's open() (engine.cu:888): blob / xq / gu / part (:775-:778), one expert table pair per card (:824),
+//     the per-card batch windows (:889-:892) and the folded-window tables (:214-:216);
+//   * this file's own lazy asks: a probe scratch that halves down to 1 MiB (:3401) and the FNX_L2_DYN_VERIFY pair
+//     (:4321-:4322).
+// Every one of those is a halve-and-retry loop that stops when the DRIVER says no, never when the reservation does.
+// That is how the 8010's boot printed "1.50 GiB kept" and answered Codex with 1,174 MiB free - 362 MiB under the
+// floor tools/l8b2_idle_loop.py will not start a round under (logs/tmp/s8z_gen_m3_systest_report.md sec.6-2).
+//
+// The two halves of the deferred demand are treated differently, because they are different kinds of ask. The parts
+// that are not negotiable are SUMMED here and taken out of the envelope the arena and its streamed slots share, so a
+// tier that reserved room for itself never finds its own arena standing on it. One prompt chunk's row buffers ARE
+// negotiable - alloc_rows() halves the chunk until the card takes it - so they are bounded at l2_pf.cu's TierRoom
+// instead of reserved: a tier with a small chunk answers with a small chunk, never by eating the growth loop's floor.
+// With FNX_L2_DEFER_CONTRACT=0 - which is what classic always is, through contract_on() - this returns `budget`
+// untouched, so the envelope, the bytes and the log line are what every build before this one had.
+double tier_envelope(double total_gib, double free_gib, double reserve_gib, double budget_gib, const Model& m,
+                     bool announce) {
+    const bool on = fnx::l2defer::contract_on();
+    if (!on) return budget_gib;
+    bool assumed = false;
+    const size_t rows_b = pf::deferred_rows_bytes(m, pf::kDefaultPfRows, &assumed);   // bounded, not reserved
+    const size_t fold_b = pf::deferred_fold_bytes();
+    const size_t table_b = pf::deferred_table_bytes();
+    const size_t dec_b = dec::deferred_bytes(m);
+    const size_t misc_b = MIB + sizeof(Seg) + 2 * sizeof(unsigned long long);   // this file's own two asks
+    const fnx::l2defer::Demand d = fnx::l2defer::demand(total_gib, fold_b, table_b, dec_b, misc_b, rows_b, assumed);
+    const double env = fnx::l2defer::envelope_after(budget_gib, d, on);
+    if (announce)
+        std::fprintf(stderr, "%s%c", fnx::l2defer::line(total_gib, free_gib, reserve_gib, budget_gib, env, d,
+                                                        fnx::l2defer::overdrawn(budget_gib, d, on)).c_str(), 10);
+    return env;
 }
 
 // (tp-opt) every split card must have a decode pick map before the tier may take work over (M3-3's drop) or hand
@@ -2322,10 +2361,17 @@ void preplan(Model& m, const std::vector<std::vector<char>>& resident, const std
     reserve = fnx::l2res::resolve(reserve, pp.total_gib, fnx::l2res::external_gib());
     pp.reserve_gib = reserve;
     const double budget = tpopt::expert_budget_gib(pp.total_gib, pp.free_gib, reserve);   // the same rule as setup()'s
-    pp.cap_gib = cap_env < budget ? cap_env : budget;
-    char num[160] = "";
-    std::snprintf(num, sizeof num, "only %.2f GiB to spend on it (free %.2f, total %.2f, reserve %.2f)", budget, pp.free_gib,
-                  pp.total_gib, reserve);
+    // Step 8z M3b: what is left AFTER this tier's own later asks land. The plan is read by the loader before setup(),
+    // so the envelope has to be cut here too or a direct load pays the reservation twice.
+    const double envelope = tier_envelope(pp.total_gib, pp.free_gib, reserve, budget, m, true);
+    const double cap_env2 = cap_env < budget ? cap_env : budget;
+    pp.cap_gib = cap_env2 < envelope ? cap_env2 : envelope;
+    char held[96] = "";
+    if (envelope < budget - 1e-9)
+        std::snprintf(held, sizeof held, ", and this tier's own later asks held %.2f of it back", budget - envelope);
+    char num[200] = "";
+    std::snprintf(num, sizeof num, "only %.2f GiB to spend on it (free %.2f, total %.2f, reserve %.2f%s)", budget, pp.free_gib,
+                  pp.total_gib, reserve, held);
     if (pp.cap_gib < 2.0) return nope(num);
 
     // One card's slice of one expert of one layer, worked out from the file: the same pools the loader is about to
@@ -2383,7 +2429,7 @@ void preplan(Model& m, const std::vector<std::vector<char>>& resident, const std
         std::vector<size_t> per_layer((size_t) NL, 0);
         for (const std::pair<double, int>& hnd : hot)
             per_layer[(size_t) ((size_t) hnd.second / (size_t) NEXP)] += pp.need_l[(size_t) ((size_t) hnd.second / (size_t) NEXP)];
-        pp.stage_bytes = stage_envelope(budget, pp.cap_gib, per_layer, stage_mib, arena_gib);
+        pp.stage_bytes = stage_envelope(envelope, pp.cap_gib, per_layer, stage_mib, arena_gib);
     }
 
     // half the ask until the card takes it, exactly as setup() halves: a desktop that grew into the free memory costs
@@ -2657,10 +2703,17 @@ void setup(Model& m) {
     t_part = fnx::load_ms();
 
     const double budget = tpopt::expert_budget_gib(c.total_gib, c.free_gib, reserve);   // the same rule as the cards, FNX_VRAM_PCT and all
-    c.cap_gib = cap_env < budget ? cap_env : budget;
-    char num[128] = "";
-    std::snprintf(num, sizeof num, "only %.2f GiB to spend (free %.2f, total %.2f, reserve %.2f, FNX_VRAM_PCT %.0f%%)", budget, c.free_gib,
-                  c.total_gib, reserve, tpopt::vram_fraction() * 100.0);
+    // Step 8z M3b: the arena and its streamed slots share the envelope AFTER this tier's own later asks are held back,
+    // so "free minus the reservation" is still true when the last of them has landed (tier_envelope() above).
+    const double envelope = tier_envelope(c.total_gib, c.free_gib, reserve, budget, m, true);
+    const double cap_env2 = cap_env < budget ? cap_env : budget;
+    c.cap_gib = cap_env2 < envelope ? cap_env2 : envelope;
+    char held[96] = "";
+    if (envelope < budget - 1e-9)
+        std::snprintf(held, sizeof held, ", and this tier's own later asks held %.2f of it back", budget - envelope);
+    char num[200] = "";
+    std::snprintf(num, sizeof num, "only %.2f GiB to spend (free %.2f, total %.2f, reserve %.2f%s, FNX_VRAM_PCT %.0f%%)", budget,
+                  c.free_gib, c.total_gib, reserve, held, tpopt::vram_fraction() * 100.0);
     if (c.cap_gib < 2.0) return off(num);
     fnx::load_phase("l2: setup: the envelope sized (budget and the FNX_L2_GIB cap)", t_part);
     t_part = fnx::load_ms();
@@ -2725,7 +2778,7 @@ void setup(Model& m) {
                 per_layer[(size_t) l] += need;
             }
         }
-        c.stage_bytes = stage_envelope(budget, c.cap_gib, per_layer, pf_floor_mib, arena_gib);
+        c.stage_bytes = stage_envelope(envelope, c.cap_gib, per_layer, pf_floor_mib, arena_gib);
     }
     // and what the startup line plus the prompt path read together: with FNX_L2_PF=2 nothing was reserved to stream,
     // so the tier answers for the experts its arena holds and for nothing else

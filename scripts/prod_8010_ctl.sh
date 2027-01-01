@@ -27,9 +27,14 @@
 #   （未設定ならエンジンの既定のまま。classic では必ず env -u で消える）:
 #     ZB_SWAP_FLOOR_MIB -> FNX_ZB_SWAP_FLOOR_MIB     （grow でも未設定。-1 は SWAP 節を止め、数値は絶対レベル判定へ戻る）
 #     ZB_HYDRATE_ROWS   -> FNX_ZERO_BOOT_HYDRATE_ROWS（grow 既定 1024 席 / quiet boundary。エンジン既定は 64、sfnx.cpp:1396）
-#     L3_CAP_MIB        -> FNX_L3_CAP_MIB            （grow 既定 8192 MiB / 1 カード。B-1 後は Decode 専用枠で、4096 は
-#                                                       1 層 83 行 < 需要 92 行 のevict 一周（built 1.39M / dropped 1.39M）で
-#                                                       Decode に 5.35 ms/round 掛けた。8192 = 166 行/層（根拠は grow_env の注））
+#     L3_CAP_MIB        -> FNX_L3_CAP_MIB            （grow 既定 auto = fnx::mem::plan() の解（tp_opt.hpp の統一
+#                                                       プランナが、実効 ceiling から self_nonreclaimable とページ
+#                                                       キャッシュ余白 kPlanCacheKeepGiB=10.5 を引いて残った額を
+#                                                       l3_auto / ncard へ配る）。B-1 後の 8192 MiB / 1 カードという固定値は
+#                                                       56 GiB 枠の実測専用で、大容量機では枠を持て余し省 RAM 機では
+#                                                       起動ガードに弾かれた（実測 13 MiB 単位バグは
+#                                                       logs/tmp/s8z_gen_m2bugfix_gateS.txt）。auto / 整数、不正値 rc=66。
+#                                                       実既定の代入行は :551、数値撤退は L3_CAP_MIB=8192 / =4096）
 #     L2_DYN_FILE       -> FNX_L2_DYN_FILE           （grow でも未設定 = エンジン既定 1。0 にすると Step 2A のファイル昇格だけ止まる）
 #     L2_DYN_FILE_N     -> FNX_L2_DYN_FILE_N         （grow 既定 256 行 / 1 回。エンジン既定は 16 行。64 pairs の swap 実測 p50
 #                                                       7.7 ms なので 4 倍でも境界停止は約 31 ms、需要への追従を 4 倍化する）
@@ -100,6 +105,21 @@
 #                                                       実測アンカーは 75%（allowed 26.67 の 20 本）で wait_l3 が
 #                                                       6.14 -> 2.31 ms（logs/tmp/s8z_tier1_bench.txt）。A/B は 75/85/95。
 #                                                       数値を渡せば auto を完全に無視する）
+#     L2_DEFER_CONTRACT -> FNX_L2_DEFER_CONTRACT     （grow 既定 1。tier の予約を「確保した瞬間」ではなく「稼働中
+#                                                       ずっと」の約束にする 2 段契約（src/l2_defer.hpp）。1 にすると
+#                                                       arena とその stream slot の envelope から、tier が AFTER に自分で
+#                                                       買う分（差分 fold / run table・expert maps / decode 窓 / probe /
+#                                                       runtime margin）を先に控除し、1 prompt chunk の行バッファは
+#                                                       l2_pf.cu の TierRoom が床を割らないよう bounded にする。
+#                                                       0 = 即従来（envelope は budget と同一・ログ 2 行も出ない）。
+#                                                       classic は contract_on() が false なのでこの節を通らなくても
+#                                                       1 バイトも変わらない）
+#     L2_DEFER_MARGIN_GIB -> FNX_L2_DEFER_MARGIN_GIB  （grow 既定 auto = clamp(max(0.20, 2% card), 0.20, 0.75)。
+#                                                       cublasLt の handle と algorithm cache、graph pool など、
+#                                                       「エンジンの計算が始まった後」に伸びる分の実測余白。
+#                                                       5070 で 481 MiB あった後続確保のうち名前の付いた部分以外を
+#                                                       この枠が受け持つ（logs/tmp/s8z_gen_m3_systest_report.md §6-2）。
+#                                                       auto / 0..8 の小数、それ以外 rc=66）
 #   C++ 側は読めない値を黙って既定へ戻す（env_int）か例外でティアを閉じる（env_num）ので、数で無い値はここで rc=66 ではねる。
 #   終了コード: 0 ok / 1 起動・検診の失敗 / 60 ラッパが無い / 62 grow 配置が未検証 / 64 知らない引数・start でポートが已在る / 66 実測ノブ（ZB_SWAP_FLOOR_MIB など）が数値・範囲で無い
 set -euo pipefail
@@ -126,7 +146,7 @@ LOOP_LOG="${LOOP_LOG:-$STATE_DIR/grow_loop.log}"
 TOOLS="$REPO/tools"
 PY="${STRATA_TP_PYTHON:-/run/media/utamaru/SSD-PUTU3C/strata_env/venv/bin/python3}"
 
-GROW_BIN_MD5="${GROW_BIN_MD5:-aef6d554f6533a42a8b5a048ae6236f4}"  # logs/tmp/s8z_gen_m3_gateB.txt（Step 8z 汎用化 M3 の host 側だけ。SASS は 0 行差分）
+GROW_BIN_MD5="${GROW_BIN_MD5:-4146e11eb27a2bd5daaec678a902d385}"  # logs/tmp/s8z_gen_m3_resfix_gateB.txt（Step 8z 汎用化 M3b の host 側だけ。SASS は 0 行差分）
 GROW_SEATS="${GROW_SEATS:-24:370,40:449,27:311,44:402,3:78,15:494}" # logs/tmp/s8b18_loop/live/engine_online.log で実発火
 GROW_RANK="${GROW_RANK:-1}"
 # FNX_ZB_SWAP_FLOOR_MIB の C++ 既定は Step 2A-1 で「増分判定」になった（zero_boot.hpp:478-530 の parse_swap_gate:
@@ -168,6 +188,7 @@ GROW_KNOBS=(FNX_ZERO_BOOT FNX_ZERO_BOOT_HYDRATE FNX_ZERO_BOOT_HYDRATE_ROWS FNX_Z
             # grow 専用なのでここへ載せる = switch classic と自動フォールバックの両方で必ず env -u される。
             FNX_ZB_PF_SEED FNX_L3_DROP_PROMOTED FNX_L2_DYN_SHAPE FNX_L2_DYN_MIN_GAIN_PT
             FNX_L2_DYN_SHAPE_REF_TOKENS FNX_L2_EXTERNAL_RESERVE_GIB FNX_L2_RESERVE_GIB
+            FNX_L2_DEFER_CONTRACT FNX_L2_DEFER_MARGIN_GIB
             STRATA_SOLVER_PYTHON CUDA_LAUNCH_BLOCKING)
 
 # classic へ渡さない物は GROW_KNOBS では足りない（2026-12-31 の Step 1 実測で、grow 起動の 11.5 s 失敗から自動
@@ -674,6 +695,20 @@ grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実
         GROW_ENV+=("FNX_L2_EXTERNAL_RESERVE_GIB=${_ext_res}")
         defaulted+=("L2_EXTERNAL_RESERVE_GIB=${_ext_res}（GROW_FREE_MIB_FLOOR=${GROW_FREE_MIB_FLOOR} から）")
     fi
+    # ---------------------------------------------------------------- Step 8z M3b（実戦システムテスト §6-2 の根治）
+    # tier の「予約」は確保した瞬間の事実ではなく、稼働し続けている間の約束でなければならない。8010 は
+    # 起動ログで reserve 1.50 GiB（:41899）と arena 6.50 GiB（:41901）を宣言した後に、自分の run table・expert
+    # maps・差分 fold・decode 窓・probe を同じカードへ順に載せ、稼働後の実空きは 1,174 MiB になった
+    # （床 1,536 MiB より 362 MiB 少ない）。成長ループ（l8b2_idle_loop.py --free-mib-floor 1536）はその床を
+    # 見るので、以後蒸留を断り続けた。内訳は src/l2_defer.hpp の先頭に一次行番号で書いてある。
+    # FNX_L2_DEFER_CONTRACT=1 は arena と stream slot の envelope からその後続確保を先に控除する（交渉できない分）。
+    # 1 prompt chunk の行バッファだけは「小さくても動く」ので予約せず、l2_pf.cu の TierRoom が床を割る ask を
+    # 拒否する（小さい chunk が答える = 稼働中の観測が止まるよりマシ）。0 にした瞬間に envelope は budget と
+    # 同一になり、ログ 2 行（two-tier contract / settled）も消える = 1 秒撤退。classic は zero_boot() が off なので
+    # contract_on() が false、このノブが載っていても載っていなくても挙動・バイト・ログとも従来と同一。
+    if [ -z "${L2_DEFER_CONTRACT+x}" ]; then L2_DEFER_CONTRACT=1; defaulted+=(L2_DEFER_CONTRACT=1); fi
+    bench_knob L2_DEFER_CONTRACT FNX_L2_DEFER_CONTRACT bit || true
+    bench_knob L2_DEFER_MARGIN_GIB FNX_L2_DEFER_MARGIN_GIB numauto 0 8 || true
     if [ ${#defaulted[@]} -gt 0 ]; then
         say "grow 既定（運用者の同名 env で上書き、明示的に空にすればエンジン既定へ戻る）: ${defaulted[*]}"
     fi
