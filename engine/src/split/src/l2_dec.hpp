@@ -17,6 +17,7 @@
 // fails mid-decode hands the picks back to the cards and the host worker instead of throwing.
 #pragma once
 
+#include <cstddef>
 #include <string>
 
 #include "kernels.hpp"
@@ -32,6 +33,12 @@ namespace dec {
 // take the arena for decode on behalf of `card`, whose mapped page-locked box is hbox. False: this card answers every
 // pick itself, as it did before. Never throws; the first refusal prints one line with the reason and stays refused.
 bool open(int card, Model& m, CpuMoeBox* hbox);
+
+// Step 8z M3b (l2_defer.hpp): every byte open() below will ask the TIER card for - blob / xq / gu / part and the
+// three folded-window tables - priced from the model and the environment without touching CUDA. l2_offload.cu
+// reserves this out of the arena's envelope before the arena asks for a byte, because today it landed after the
+// reservation was printed and nothing was watching it.
+std::size_t deferred_bytes(const Model& m);
 
 // M3-2 step 1 (docs/m3_plan.md sec.9.11), all three of them only for a re-lay at a pass boundary:
 //

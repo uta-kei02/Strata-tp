@@ -77,6 +77,11 @@ struct Stats {
     // shows 1,199,102 built against 1,191,096 dropped and 5,737,245 refused with nothing saying which was which).
     unsigned long long peek_hits = 0, peek_miss = 0;
     unsigned long long refused_building = 0, refused_room = 0, refused_source = 0;
+    // Step 8z M3 column 2: the rows a caller handed in from bytes it had ALREADY read (seed_if_room), the seeds the
+    // bound turned away, and the rows taken back because a HIGHER tier now holds them (drop_if_unpinned). `dropped`
+    // stays the one number for "a row left the pool"; promoted_drops is a subset of it, said apart because a
+    // promotion is a win and an eviction is a cost, and an operator has to be able to tell the two apart.
+    unsigned long long seeded = 0, seed_no_room = 0, promoted_drops = 0;
     std::size_t chunks = 0, mapped_bytes = 0, cap_bytes = 0, row_bytes = 0;
     int ready_rows = 0, building_rows = 0, pinned_rows = 0, free_rows = 0;
 };
@@ -88,6 +93,7 @@ struct Counters {
     std::atomic<unsigned long long> waits{0};
     std::atomic<unsigned long long> peek_hits{0}, peek_miss{0};
     std::atomic<unsigned long long> refused_building{0}, refused_room{0}, refused_source{0};
+    std::atomic<unsigned long long> seeded{0}, seed_no_room{0}, promoted_drops{0};
     void snap(Stats& s) const {
         s.built = built.load(std::memory_order_relaxed);
         s.dropped = dropped.load(std::memory_order_relaxed);
@@ -101,6 +107,9 @@ struct Counters {
         s.refused_building = refused_building.load(std::memory_order_relaxed);
         s.refused_room = refused_room.load(std::memory_order_relaxed);
         s.refused_source = refused_source.load(std::memory_order_relaxed);
+        s.seeded = seeded.load(std::memory_order_relaxed);
+        s.seed_no_room = seed_no_room.load(std::memory_order_relaxed);
+        s.promoted_drops = promoted_drops.load(std::memory_order_relaxed);
     }
 };
 
@@ -261,6 +270,7 @@ private:
         lk.lock();
         if (!filled) {
             free_rows_.push_back(dst);  // nothing of it was written, so the bytes go straight back
+            sync_free_mirror();
             s.st.store(ABSENT, std::memory_order_release);
             cv_.notify_all();  // the claim is gone: a sleeper may build it itself, or learn the file cannot answer
             ct_.refused.fetch_add(1, std::memory_order_relaxed);
@@ -406,7 +416,7 @@ public:
         // pool is that same width; the acquire inside try_pin() is what makes the value visible to this thread.
         // A caller whose buffer is any other width is asking a shape this engine does not have, and writing an
         // unmeasured number of bytes into someone else's page-locked line is worse than saying no.
-        const bool exact = (len == row_bytes_);
+        const bool exact = (len == row_at_.load(std::memory_order_acquire));
         if (exact) std::memcpy(dst, row, len);
         release(expert);   // keep = true: the bytes are the file's, and this pool's bound stays the decode's
         return exact;
@@ -418,12 +428,144 @@ public:
         return (int) slots_[(std::size_t) expert].st.load(std::memory_order_acquire);
     }
 
+    // ---- Step 8z M3 column 2: planting a row the caller already read, and taking one back that a higher tier holds.
+    //
+    // Why the pool starts EMPTY under FNX_ZERO_BOOT, and why that costs the first decode: Step 8z B-1 (FNX_ZB_PF_DIRECT)
+    // and M2's fill scratch (FNX_ZB_FILL_SCRATCH) both cut a cold row straight into the byte destination they need --
+    // the prompt's stage seat, or a scratch slot on its way to VRAM -- so no prompt byte and no hydration byte ever
+    // lands in this pool. The 2027-01-01 grow A/B is the record: the same run's first decode window paid
+    // `wait_l3 58.65 ms` with the pool at `0 ready` and `71,066 refused(building)`, and the very next windows settled at
+    // 3.02 ms once the decode had built its own rows one file read at a time (logs/tmp/s8z_gen_m1m2_live_ab_v3.txt's
+    // decprof lines). The bytes were in the process's hands during the pass before it, and thrown away.
+    //
+    // seed_if_room() takes them: a caller that has the row's bytes in hand (the prompt's stage seat after
+    // expert_fill::fill_row_split, the tier's pinned slot line after fill_row) hands them over, and the pool keeps a
+    // copy IF IT HAS ROOM FOR ONE WITHOUT ASKING ANYBODY ELSE TO GIVE THEIR ROWS BACK. The room rule is the whole
+    // point: take_row_locked() (below) maps another chunk inside the bound and, once the bound is mapped, picks an LRU
+    // victim; a seed stops at the chunk step. So a seed can never be the reason a hot decode row leaves the pool,
+    // `dropped` never moves because of a seed, and the pool fills up to its bound with rows the workload actually
+    // walked. Once the bound is mapped and every row is held, the lock-free mirror below answers "no room" and the
+    // seed costs one atomic load.
+    //
+    // The caller keeps its own bytes: seeding is a copy, not a hand-over, so no seat, no stage and no slot changes
+    // owner, and a failed seed changes nothing at all. Two file reads can never happen: the seed reads nothing.
+    //
+    // The state machine is ensure_now()'s own, unchanged: claim ABSENT -> BUILDING, fill, publish address, publish
+    // READY (release), notify. While the bytes are being copied the row is BUILDING, so the one reader that could
+    // race in -- a decode worker calling ensure(wait=true) -- sleeps on cv_ and wakes to a finished row rather than
+    // to half of one. Nothing here touches try_pin's Dekker pair, the LRU clock's meaning, or fast-pin's mirror.
+    enum : int {
+        SEED_SEEDED = 0,     // the row is here now, and nobody was asked to give anything up
+        SEED_ALREADY = 1,    // it was here, or another thread is mid-build: the seed did nothing
+        SEED_NO_ROOM = 2,    // the bound is mapped and every row inside it is held or warm
+        SEED_SHAPE = 3,      // the width is not this pool's row: a seed writes exact bytes or none
+        SEED_BAD = 4,        // no bytes, or an expert outside the layer
+    };
+
+    // `a` (+ `na`) and the optional second half `b` (+ `nb`) are the row in the two halves the engine already holds
+    // apart -- prefill's stage seats keep the gu half and the down half in two different lines (prefill.cu:1912), and
+    // the pool's row is those same two halves back to back (copy_if_ready / peek's two memcpy at prefill.cu:2119-2121).
+    int seed_if_room(int expert, const char* a, std::size_t na, const char* b = nullptr, std::size_t nb = 0) {
+        if (!a || na == 0 || expert < 0 || expert >= nexp_ || (b && nb == 0)) return SEED_BAD;
+        const std::size_t rb = na + nb;
+        Slot& s = slots_[(std::size_t) expert];
+        if (s.st.load(std::memory_order_acquire) != ABSENT) return SEED_ALREADY;
+        const std::size_t seen = row_at_.load(std::memory_order_acquire);
+        if (seen && seen != rb) return SEED_SHAPE;
+        if (rb > cap_bytes_) return SEED_NO_ROOM;
+        // the lock-free door: both mirrors only ever lag LOW (each is written under mu_ right after the number it
+        // mirrors), so the one thing this can say wrongly is "no room" for a pool that has just freed a row -- which
+        // costs one missed seed, never an eviction and never a wrong byte.
+        if (free_at_.load(std::memory_order_relaxed) == 0 &&
+            mapped_at_.load(std::memory_order_relaxed) >= cap_bytes_) {
+            ct_.seed_no_room.fetch_add(1, std::memory_order_relaxed);
+            return SEED_NO_ROOM;
+        }
+        char* dst = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (s.st.load(std::memory_order_acquire) != ABSENT) return SEED_ALREADY;
+            if (row_bytes_ == 0) {
+                row_bytes_ = rb;
+                row_at_.store(rb, std::memory_order_release);
+            } else if (row_bytes_ != rb) {
+                ct_.size_mismatch.fetch_add(1, std::memory_order_relaxed);
+                return SEED_SHAPE;
+            }
+            // room, and only the two kinds of room that cost nobody: what is already mapped and unused, then one more
+            // chunk of the bound. take_row_locked()'s third step -- evict the least recently touched row -- is
+            // deliberately not reached from here.
+            while (free_rows_.empty() && mapped_bytes_ < cap_bytes_) {
+                const std::size_t left = cap_bytes_ - mapped_bytes_;
+                const std::size_t want = chunk_bytes_ < left ? chunk_bytes_ : left;
+                if (want < rb) break;
+                void* p = alloc_.alloc ? alloc_.alloc(alloc_.ud, want) : nullptr;
+                if (!p) break;
+                chunks_.push_back({p, want});
+                mapped_bytes_ += want;
+                mapped_at_.store(mapped_bytes_, std::memory_order_relaxed);
+                const std::size_t rows = want / rb;
+                if (!rows) break;
+                for (std::size_t r = rows; r-- > 0;) free_rows_.push_back((char*) p + r * rb);
+            }
+            if (free_rows_.empty()) {
+                sync_free_mirror();
+                ct_.seed_no_room.fetch_add(1, std::memory_order_relaxed);
+                return SEED_NO_ROOM;
+            }
+            dst = free_rows_.back();
+            free_rows_.pop_back();
+            sync_free_mirror();
+            unsigned char expect = ABSENT;
+            if (!s.st.compare_exchange_strong(expect, BUILDING, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                free_rows_.push_back(dst);   // the CAS says somebody else claimed it between the look and the lock:
+                sync_free_mirror();          // give the row back untouched and report what they already are
+                return SEED_ALREADY;
+            }
+        }
+        std::memcpy(dst, a, na);
+        if (b && nb) std::memcpy((char*) dst + na, b, nb);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            s.addr.store((uintptr_t) dst, std::memory_order_relaxed);
+            s.st.store(READY, std::memory_order_release);   // the bytes, then the address, then READY
+            s.stamp.store(clock_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            ct_.built.fetch_add(1, std::memory_order_relaxed);   // the pool holds a row it can answer, whoever read it
+            ct_.seeded.fetch_add(1, std::memory_order_relaxed);  // ... and this one arrived by way of a seed
+            cv_.notify_all();
+        }
+        return SEED_SEEDED;
+    }
+
+    // Take a row back because a HIGHER tier now answers it: the loader parked it in the card's VRAM (L1,
+    // Engine::zero_hydrate) or the tier raised it into its own resident set (l2: dyn: swap). The pool's page-locked
+    // frame is then worth more to the next cold row than to this one, because a row two tiers hold does not need a
+    // third copy.
+    //
+    // Nothing is forced: the seat only goes when NO reference is on it. drop_locked() is the only thing that moves a
+    // row, and it does the state-first / count-second Dekker pair and rolls itself back when a reader arrived in
+    // between -- so a row the decode is copying right now is never taken out from under it, which is the property
+    // FNX_L3_FAST_PIN and PR #27 exist to keep.
+    bool drop_if_unpinned(int expert) {
+        if (expert < 0 || expert >= nexp_) return false;
+        Slot& s = slots_[(std::size_t) expert];
+        if (s.st.load(std::memory_order_acquire) != READY) return false;
+        if (s.ref.load(std::memory_order_acquire) != 0) return false;   // advisory; drop_locked is the authority
+        bool gone = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            gone = drop_locked(expert);
+        }
+        if (gone) ct_.promoted_drops.fetch_add(1, std::memory_order_relaxed);
+        return gone;
+    }
+
     Stats stats() const {
         std::lock_guard<std::mutex> lk(mu_);
         Stats r = st_;
         ct_.snap(r);
         r.cap_bytes = cap_bytes_;
-        r.row_bytes = row_bytes_;
+        r.row_bytes = row_at_.load(std::memory_order_acquire);
         r.chunks = chunks_.size();
         r.mapped_bytes = mapped_bytes_;
         r.free_rows = (int) free_rows_.size();
@@ -492,6 +634,10 @@ private:
         return false;
     }
 
+    // under mu_. the lock-free door of seed_if_room() reads this; every mutation of free_rows_ is followed by it, so
+    // it can only ever lag LOW (a seed that finds 0 when the truth is 1 loses one planting, nothing else).
+    void sync_free_mirror() { free_at_.store(free_rows_.size(), std::memory_order_relaxed); }
+
     // under mu_. the least recently touched row nobody is holding, if any. The reference read here is a filter that
     // skips the obvious candidates; the authority is drop_locked, which re-checks the count after the state has
     // moved. A slot can gain a reader between this scan and that CAS, and a CAS that rolls itself back is normal.
@@ -531,18 +677,21 @@ private:
         }
         s.addr.store(0, std::memory_order_relaxed);
         free_rows_.push_back((char*) a);
+        sync_free_mirror();
         ct_.dropped.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
 
     // under mu_. one row's worth of bytes to fill, or null when nothing can be given
     char* take_row_locked(std::size_t rb) {
-        if (row_bytes_ == 0) row_bytes_ = rb;
-        else if (row_bytes_ != rb) {
+        if (row_bytes_ == 0) {
+            row_bytes_ = rb;
+            row_at_.store(rb, std::memory_order_release);
+        } else if (row_bytes_ != rb) {
             ct_.size_mismatch.fetch_add(1, std::memory_order_relaxed);
             return nullptr;
         }
-        if (row_bytes_ > cap_bytes_) return nullptr;  // the bound cannot hold even one row
+        if (row_bytes_ > cap_bytes_) { sync_free_mirror(); return nullptr; }  // the bound cannot hold even one row
         // Room comes from what is already mapped first, then from the bound, and only then from somebody else's row:
         // the bound is the locked-memory budget the run signed up for, so filling it is no reason to let a warm row go.
         // Eviction is what happens once the bound is mapped and every row in it is held or warmer than this ask.
@@ -563,15 +712,16 @@ private:
         int refused_drops = 0;  // victims the pool offered and a reader claimed first
         while (free_rows_.empty()) {
             const int v = pick_victim_locked();
-            if (v < 0) return nullptr;     // every row inside the bound is held: nothing here can be given away
+            if (v < 0) { sync_free_mirror(); return nullptr; }   // every row inside the bound is held
             if (drop_locked(v)) continue;  // a row nobody is reading goes back, and the ask takes its place
             // Another ask's reader took the seat between the scan and the CAS. Retrying is honest -- any of those
             // rows can come free at any moment -- but it has to end: a scan that keeps offering the same seats is a
             // pool with nothing left to give, so the ask goes back null rather than spinning under the lock.
-            if (++refused_drops > nexp_ + 1) return nullptr;
+            if (++refused_drops > nexp_ + 1) { sync_free_mirror(); return nullptr; }
         }
         char* out = free_rows_.back();
         free_rows_.pop_back();
+        sync_free_mirror();
         return out;
     }
 
@@ -580,6 +730,16 @@ private:
     std::size_t cap_bytes_ = 0, chunk_bytes_ = 0, row_bytes_ = 0, mapped_bytes_ = 0;
     // the FNX_L3_FAST_PIN mirror of mapped_bytes_, above: written only under mu_, read lock-free by release()
     std::atomic<std::size_t> mapped_at_{0};
+    // the mirror of free_rows_.size(), written under mu_ beside every push and pop: seed_if_room()'s lock-free door
+    std::atomic<std::size_t> free_at_{0};
+    // Step 8z M3 (TSan): the row width is fixed by the FIRST touch of this pool -- take_row_locked()'s first build, or
+    // seed_if_room()'s first planting -- and both do it under mu_, but the door in seed_if_room() and copy_if_ready()
+    // look at the width WITHOUT the lock, so a plain std::size_t there races the first build (lifecycle_sim_test's
+    // phase 9 named it: "Read of size 8 at ... in seed_if_room ... Previous write ... in take_row_locked (mutex M0)").
+    // The value never changes after that first touch and every row of one pool is that one width, so an acquire mirror
+    // answers the door with exactly what the lock would answer -- and a door that reads 0 before the first touch simply
+    // falls through to the lock, where the width is checked again as the authority.
+    std::atomic<std::size_t> row_at_{0};
     int nexp_ = 0;
     std::atomic<unsigned long long> clock_{0};  // LRU clock: an advisory order, so relaxed is enough
     mutable std::mutex mu_;

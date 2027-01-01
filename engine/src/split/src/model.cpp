@@ -270,14 +270,19 @@ static const char* const kDemandPagingTail =
 // takes it back once the tier has handed those copies back. done, when a caller hands one over, keeps what was asked
 // for and how far the lock got, which is all that tail needs. Both default to the way it was before.
 std::string lock_tables(const std::vector<const Tensor*>& ts, uint64_t hold_back = 0,
-                        std::vector<Model::TableLock>* done = nullptr, bool read_in = true) {
+                        std::vector<Model::TableLock>* done = nullptr, bool read_in = true,
+                        const std::vector<uint64_t>* floors = nullptr) {
     std::vector<LockPart> parts;
     uint64_t want = 0;
-    for (const Tensor* t : ts) {
+    for (size_t k = 0; k < ts.size(); ++k) {
+        const Tensor* t = ts[k];
         LockPart p;
         p.name = t->name.c_str();
         p.data = t->data;
         p.nbytes = t->nbytes;
+        // Step 8z generalized M2: the part's floor, when the caller named one. Without it plan_lock() is the prefix
+        // split every build until now ran (memlock.hpp:161-177), which is the whole point of the parameter existing.
+        if (floors != nullptr && k < floors->size()) p.floor_bytes = (size_t) (*floors)[k];
         parts.push_back(p);
         want += lock_page_ceil(t->nbytes) + kLockPage;
     }
@@ -298,6 +303,40 @@ std::string lock_tables(const std::vector<const Tensor*>& ts, uint64_t hold_back
     const std::string line = lock_line(parts, out, why.c_str(), read_in ? "" : kDemandPagingTail);
     if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
     return line;
+}
+
+// FNX_MLOCK_ORDER (M2, design revision 2.4): which table the budget's prefix rule feeds first. The default is the
+// order this file's own note measured (PLE first: about 24 scattered rows of it a token against one row of the token
+// embedding, and 2,996 tokens/s against 160 with only the token embedding locked), so nothing moves unless somebody
+// asks. A name this loader cannot read stops the start-up naming the variable and the value, the way every other
+// string knob does (engine.cu's FNX_ST2_PRIO); it is not silently a default, because the order is exactly the kind
+// of number an operator turns when the first one was wrong.
+static bool mlock_order_tok_first() {
+    const char* v = std::getenv("FNX_MLOCK_ORDER");
+    if (v == nullptr || *v == '\0') return false;
+    char name[24];
+    size_t n = 0;
+    for (; v[n] != '\0' && n + 1 < sizeof(name); ++n)
+        name[n] = (v[n] >= 'A' && v[n] <= 'Z') ? (char) (v[n] - 'A') : v[n];
+    name[n] = '\0';
+    if (std::strcmp(name, "ple,tok") == 0) return false;
+    if (std::strcmp(name, "tok,ple") == 0) return true;
+    throw std::runtime_error(std::string("FNX_MLOCK_ORDER: '") + v + "' is not ple,tok or tok,ple");
+}
+
+// FNX_MLOCK_TOK_MIN_MIB (M2): the slice of token_embd.weight a run keeps whatever the budget is, in MiB. Unset, empty
+// or "auto" means min(the table itself, 1 GiB) -- the floor fnx::mem::tok_floor_bytes() is unit-tested for, and on
+// this build the table (322.1 MiB of IQ4_XS) is under the 1 GiB ceiling, so the floor is the table: the whole of the
+// one row a token costs, for the price of 1.2% of the pair. 0 turns the floor off and the split is the old one. A
+// value that is not a number is the same answer as the floor being where the arithmetic put it: the default, never a
+// guess. tp_opt.hpp:102-107's account calls this "auto" too: a number the box answers, not one a README guessed.
+static uint64_t mlock_tok_floor_bytes(const Tensor& t) {
+    const char* v = std::getenv("FNX_MLOCK_TOK_MIN_MIB");
+    if (v == nullptr || *v == '\0' || fnx::mem::plan_word_is_auto(v)) return fnx::mem::tok_floor_bytes((uint64_t) t.nbytes);
+    char* end = nullptr;
+    const unsigned long long mib = std::strtoull(v, &end, 10);
+    if (end == v) return fnx::mem::tok_floor_bytes((uint64_t) t.nbytes);
+    return mib * 1024ull * 1024ull;
 }
 
 // the stager's groups for load_card: group l every tensor of layer l, group NL the output head's. The head is read
@@ -2031,14 +2070,38 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         // FNX_MLOCK_AFTER_DROP: hold the tier's expected hand-back out of the account for now, and keep what each table
         // got, so engine.cu can lock the rest the moment drop_host has given that RAM back (Model::lock_after_drop).
         const bool pre = table_prefault();
+        // Step 8z generalized M2 (revision 2.4). The order stays the one the note above measured, and the small table
+        // gets a floor instead: with an 8 GiB account the old split handed 8.00 GiB to the PLE and none of it to
+        // token_embd.weight (memlock.hpp's prefix rule), and the row the host gathers once a token has been faulting
+        // for the rest of the run. A floor of 322.1 MiB -- 1.2% of the pair, and the whole of that table -- is the
+        // same answer either way round, so no measurement had to be re-traded to get it. FNX_MLOCK_TOK_MIN_MIB=0
+        // puts the old split back exactly; FNX_MLOCK_ORDER=tok,ple is there for the A/B the design asks for.
+        const bool tok_first = mlock_order_tok_first();
+        const std::vector<const Tensor*> ts = tok_first ? std::vector<const Tensor*>{tok_embd, ple_table}
+                                                        : std::vector<const Tensor*>{ple_table, tok_embd};
+        const uint64_t tok_floor = mlock_tok_floor_bytes(*tok_embd);
+        std::vector<uint64_t> floors(ts.size(), 0);
+        for (size_t k = 0; k < ts.size(); ++k)
+            floors[k] = ts[k] == tok_embd ? tok_floor : 0;
         const bool all =
-            lock_tables({ple_table, tok_embd}, (uint64_t) (drop_credit_gib() * (1ull << 30)), &table_locks, pre).empty();
+            lock_tables(ts, (uint64_t) (drop_credit_gib() * (1ull << 30)), &table_locks, pre, &floors).empty();
+        // The planner's second half needs the same two numbers this line prints, and reads them from here rather than
+        // measuring them again: the host RAM plan (fnx::mem::plan) is what decides the pools' bound seconds later, and
+        // a plan built on a table size it invented is a plan nobody can check (fnx::mem::note_model_tables).
+        fnx::mem::note_model_tables((double) tok_embd->nbytes / (double) fnx::mem::kPlanGib,
+                                    (double) ple_table->nbytes / (double) fnx::mem::kPlanGib, NCARD);
         // "read" is the truth only when the read-in happened. Off, the line says what the run did instead, so a reader
         // of one log line is not told 29.5 GB came into RAM when the account locked 2 GiB of it and nothing else.
         std::fprintf(stderr, "fnx: %s and %s (%.1f GB) %s in RAM in %.1f s\n", tok_embd->name.c_str(), ple_table->name.c_str(),
                      (tok_embd->nbytes + ple_table->nbytes) / 1e9,
                      all ? "locked" : (pre ? "read" : "left to demand paging"),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        if (!all && tok_floor != 0)
+            std::fprintf(stderr, "fnx: word tables: token_embd.weight keeps its first %.1f MiB of the account no matter"
+                                 " what the budget says (FNX_MLOCK_TOK_MIN_MIB=%s), the rest of it follows FNX_MLOCK_ORDER=%s\n",
+                         (double) std::min<uint64_t>(tok_floor, (uint64_t) tok_embd->nbytes) / (1024.0 * 1024.0),
+                         std::getenv("FNX_MLOCK_TOK_MIN_MIB") ? std::getenv("FNX_MLOCK_TOK_MIN_MIB") : "auto",
+                         tok_first ? "tok,ple" : "ple,tok");
         fnx::load_phase("model: word tables read and page-locked (token_embd + PLE)", t_lock);
     }
     for (int64_t v : g.ia(p + "ple.layer_multipliers")) ple_mult.push_back((uint64_t) v);
@@ -2325,8 +2388,15 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     // fits a 64 GiB box instead of a refusal of a load that would have needed a tenth of it. Only a run that has a
     // plan is reworded: with no plan (a FNX_27B build, an ATTACHing worker) the floor below still speaks. Off, this
     // line does not exist and the check reads the residency plan exactly as it did.
-    if (fnx::zero_boot() && plan_host_experts_gib >= 0.0)
-        plan_host_experts_gib = fnx::seat::host_budget_gib(fnx::seat::cold_budget_mib(4096), NCARD);
+    // Step 8z generalized M2 (revision 2.1/2.2): under a zero boot this ceiling is the planner's answer, not a fixed
+    // floor plus a margin -- see the block below, which reads the plan the same moment it prints it. Off (classic),
+    // `plan_led` is false and every number in that block is the one every build until now compared.
+    const bool zb_ceiling = fnx::zero_boot() && plan_host_experts_gib >= 0.0;
+    const fnx::mem::Plan zb_plan = zb_ceiling ? fnx::mem::boot_plan() : fnx::mem::Plan{};
+    const bool plan_led = zb_plan.known;
+    if (zb_ceiling)
+        plan_host_experts_gib = plan_led ? zb_plan.l3_total
+                                         : fnx::seat::host_budget_gib(fnx::seat::cold_budget_mib(4096), NCARD);
     const double t_ceiling = fnx::load_ms();
     const auto t0 = std::chrono::steady_clock::now();
     // the host RAM ceiling (default 56 GiB, OS 込み: STRATA_TP_MEM_CAP_GIB / FNX_RAM_LIMIT_GB). A load that the OOM killer
@@ -2334,8 +2404,18 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     // refuses, so the operator can raise the cap or free RAM before anything is mapped. FNX_MEM_STRICT=0 turns the refusal
     // into the line only (the launcher's cgroup memory.max is the hard version of the same number when it is available).
     {
-        const double allow = tpopt::ram_allowance_gib();
-        if (allow >= 0.0) {
+        // The one line that says where every number below came from (fnx::mem::plan_line, engine/src/tpopt/tp_opt.hpp
+        // :564). It prints what the box said at this instant -- cap_eff / hard / self / others / room -- because the
+        // failure mode it exists for is a refusal whose arithmetic nobody could re-check: the 2026-12-31 probe's
+        // "15.9 GiB is left" against a 24 GiB lock that had just completed was the engine's own mlock counted as a
+        // stranger's demand (logs/tmp/s8z_tier1_ple_oculink_probe.txt:23), and a line that prints `self` makes that
+        // visible in one read.
+        const fnx::mem::Plan& zp = zb_plan;
+        if (plan_led) std::fprintf(stderr, "%s\n", fnx::mem::plan_line(zp).c_str());
+        const double allow = plan_led ? zp.room : tpopt::ram_allowance_gib();
+        // a room the plan read as negative is an answer, not "unreadable": only the old allowance's -1 sentinel means
+        // nobody measured anything, and then the block has always stood aside
+        if (allow >= 0.0 || plan_led) {
             // The need is the plan, not a fixed floor. The 2nd bench run on this box planned 29.64 GiB of host experts
             // while the ceiling left 9.9 GiB, passed a 6 GiB floor, loaded for 360 s and was killed by the host's
             // systemd-oomd (memory PSI 50 % / 20 s) half way through - with the operator's 8000 already stopped.
@@ -2347,7 +2427,18 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
             const bool have_plan = plan_host_experts_gib >= 0.0;
             double need = floor_gib;
             if (have_plan && plan_host_experts_gib + margin > need) need = plan_host_experts_gib + margin;
-            if (have_plan)
+            // The planner's need is page-locked tables + the pools' bound + the engine's own anonymous set, from one
+            // arithmetic and with no invented margin: the margin this block used to add was calibrated on a classic
+            // plan of 24.6 GiB of page-locked expert originals, and a zero boot has none of those. It is the same
+            // number the pools will be sized with seconds later, because both read fnx::mem::boot_plan()'s one memo
+            // (zero_boot.hpp:195-212 has made "two moments, one number" a rule since the pools were born).
+            if (plan_led) need = zp.need;
+            if (plan_led)
+                std::fprintf(stderr, "fnx: host RAM ceiling %.1f GiB (STRATA_TP_MEM_CAP_GIB / FNX_RAM_LIMIT_GB): "
+                                     "%.1f GiB is left for the engine on this box; the plan asks %.2f GiB of page-locked"
+                                     " word tables + %.1f GiB of cold pools + %.1f GiB of its own anonymous set = %.1f GiB%c",
+                             tpopt::mem_cap_gib(), allow, zp.mlock, zp.l3_total, zp.anon, need, 10);
+            else if (have_plan)
                 std::fprintf(stderr, "fnx: host RAM ceiling %.1f GiB (STRATA_TP_MEM_CAP_GIB / FNX_RAM_LIMIT_GB): %.1f GiB is left for the engine on this box; "
                                      "the plan puts %.1f GiB of experts in host RAM and needs +%.1f GiB of margin = %.1f GiB%c",
                              tpopt::mem_cap_gib(), allow, plan_host_experts_gib, margin, need, 10);
@@ -2362,7 +2453,21 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
             if (credit > 0.0)
                 std::fprintf(stderr, "fnx: about %.1f GiB of that comes back after the load with FNX_L2_DROP_HOST on, "
                                      "so this check runs against %.1f GiB (FNX_MLOCK_CREDIT_GIB)%c", credit, allow + credit, 10);
-            if (allow + credit < need && tpopt::env_num("FNX_MEM_STRICT", 1.0) != 0.0)
+            // the same refusal test as always -- room plus the hand-back credit against the need, under FNX_MEM_STRICT --
+            // with the zero boot's own sentence, because the levers it names (FNX_MLOCK_MAX_GIB, FNX_L3_CAP_MIB) are the
+            // ones that number this plan. Classic falls through to the message every run until now printed.
+            const bool refuse = allow + credit < need && tpopt::env_num("FNX_MEM_STRICT", 1.0) != 0.0;
+            if (refuse && plan_led)
+                throw std::runtime_error("fnx: the zero boot plans " + std::to_string((long) (need + 0.5)) +
+                                         " GiB of host RAM (" + std::to_string((long) (zp.mlock + 0.5)) + " GiB of "
+                                         "page-locked word tables + " + std::to_string((long) (zp.l3_total + 0.5)) +
+                                         " GiB of cold pools + " + std::to_string((long) (zp.anon + 0.5)) +
+                                         " GiB of its own anonymous set) and the ceiling leaves " +
+                                         std::to_string((long) allow) + " GiB: raise STRATA_TP_MEM_CAP_GIB, free RAM, "
+                                         "give FNX_MLOCK_MAX_GIB / STRATA_TP_MLOCK_MAX_GIB less of the tables, or lower "
+                                         "FNX_L3_CAP_MIB (auto says the same thing in one line). FNX_MEM_STRICT=0 "
+                                         "starts anyway and lets the host OOM killer decide");
+            if (refuse)
                 throw std::runtime_error("fnx: the load needs " + std::to_string((long) (need + 0.5)) + " GiB of host RAM but only " +
                                          std::to_string((long) allow) + " GiB is free under the " +
                                          std::to_string((long) tpopt::mem_cap_gib()) +
@@ -2498,9 +2603,19 @@ long long mib_env(const char* name, long long dflt) {
 void Model::prepare_cold_pools() {
     // the same bound the host RAM ceiling was checked against some seconds earlier, read the same way, so the two
     // moments cannot state different numbers about one boot (fnx::seat::cold_budget_mib)
-    const size_t cap_all = (size_t) fnx::seat::cold_budget_mib(4096) * (1ull << 20);
+    // Step 8z M2-bugfix (Bug A): the division that cuts that bound into one pool per layer moved into
+    // fnx::seat::cold_pool_sizing() with it, so the bound, the pool count and the verdict below are one arithmetic and
+    // a desk test can call the same function without a card (lifecycle_sim_test.cpp phase 1). The 2027-01-01 8010
+    // boot is what asked for the verdict: FNX_L3_CAP_MIB=auto answered 7 for a card -- a GiB figure returned under a
+    // MiB name, tpopt/tp_opt.hpp:846 -- cap came out at 152,917 bytes, and the run served a 17,445-token prompt with
+    // "96 pools hold 0 of 13 MiB page-locked" and 3,453,200 refusals while both cards answered
+    // "344064 expert rows ... zero because neither RAM nor the file could give them"
+    // (.../grow_state_8010/strata-tp.log:33242-33243, :34228-34237).
+    const long long cap_mib = fnx::seat::cold_budget_mib(4096);
+    const fnx::seat::ColdPoolSizing budget = fnx::seat::cold_pool_sizing(cap_mib, NL, 0);
+    const size_t cap_all = (size_t) budget.cap_all_bytes;
     const size_t chunk = (size_t) mib_env("FNX_L3_CHUNK_MIB", 64) * (1ull << 20);
-    const size_t cap = cap_all / (size_t) NL;   // one bound per layer, so a card cannot spend its whole budget on one
+    const size_t cap = (size_t) budget.cap_bytes;   // one bound per layer, so a card cannot spend its whole budget on one
     if (!cap || !chunk) {
         std::fprintf(stderr, "fnx: zero boot: no cold expert pool (%s over %d layers, %lld MiB chunks): every cold row stays where it is\n",
                      size_text((double) cap_all).c_str(), NL, (long long) (chunk / (1ull << 20)));
@@ -2530,6 +2645,15 @@ void Model::prepare_cold_pools() {
                                    : (why ? why : "and the file cannot answer that row"));
                 continue;
             }
+            // The fail-fast (Step 8z M2-bugfix): a pool whose bound is positive but smaller than ONE row of the layer
+            // it belongs to cannot hold anything, and without this line it starts anyway and refuses every ask in
+            // silence -- l3_pool answers "room" and the published table keeps the seat's zeroed bytes, so the run
+            // answers zeros for the rest of its life (strata-tp.log:34228-34229). FNX_L3_CAP_MIB=0 is the named
+            // "no cold rows" answer and already returned above; this is the unnamed, impossible middle.
+            const fnx::seat::ColdPoolSizing seat =
+                fnx::seat::cold_pool_sizing(cap_mib, NL, (unsigned long long) (gs + ds));
+            if (seat.too_small)
+                throw std::runtime_error(fnx::seat::cold_pool_too_small_line(seat, c.dev, l));
             std::unique_ptr<ColdPool> cp(new ColdPool());
             cp->geo = rg;
             cp->dev = c.dev;

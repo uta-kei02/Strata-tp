@@ -528,7 +528,7 @@ class World:
     """One live cycle's outside world: a server on 8002, a solver, an ask, and a stage to hand back."""
 
     def __init__(self, root, solver_doc=None, tap_first_closed=6, seats=("24:370",), report_dec=True,
-                 out_dir="", write_banks=False):
+                 out_dir="", write_banks=False, tap_rotate_fails=()):
         self.root = root
         self.seats = tuple(seats) or ("24:370",)
         self.tap_dir = os.path.join(root, "tap")
@@ -539,8 +539,13 @@ class World:
         self.write_banks = bool(write_banks)
         self.state = {"applied": False, "fold_gen": 0, "fired": 0, "asked_after": 0, "solver_doc": solver_doc,
                       "dec_fired": 0, "dec_fired_rows": 0, "stop_calls": 0, "rotates": 0, "statuses": 0, "boots": [],
-                      "solver_argv": [], "grade_argv": [], "stops": [], "reloads": []}
+                      "solver_argv": [], "grade_argv": [], "stops": [], "reloads": [], "stuck_at": -1}
         self.tap_first_closed = int(tap_first_closed)
+        # Which rotate calls answer NOTHING at all, by their order in this cycle: 0 is the boot's own window,
+        # 1 the forward pass, then one plain and one hinted per pair.  The grow box of 2027-01-01 answered
+        # `0: ...: timed out` for one of them and the cycle lost gen_0006 (`grow_loop.log:3129-:3131`).  A stuck
+        # close stays stuck: every retry of it answers the same way, which is the case the cycle has to survive.
+        self.tap_rotate_fails = frozenset(int(one) for one in (tap_rotate_fails or ()))
         # Whether this fake answers the Step 8b-5 decode columns at all.  Off in the tests that walk a stage older
         # than them, on everywhere else -- the stage this runner insists on (STAGE_MD5_WANTED) answers both.
         self.report_dec = bool(report_dec)
@@ -555,6 +560,13 @@ class World:
                 return 200, tap_status(self.tap_dir, gen=0, rows=self.state["fired"], seats=self.seats), 1
             self.state["rotates"] += 1
             gen = self.state["rotates"] - 1
+            if int(self.state.get("stuck_at", -1)) >= 0:
+                # the close that stopped answering never starts answering again -- a retry asks the same busy door
+                return 0, "http://127.0.0.1:8002/v1/l8/tap: timed out", 45000
+            if gen in self.tap_rotate_fails:
+                self.state["stuck_at"] = gen
+                # the transport answer and nothing else: no status, no body, no generation inside it
+                return 0, "http://127.0.0.1:8002/v1/l8/tap: timed out", 45000
             closed = self.tap_first_closed if gen == 0 else (1110 if gen == 1 else 2090)
             return 200, tap_rotate(self.tap_dir, gen, closed, seats=self.seats), 3
         dec = ({"dec_fired": self.state["dec_fired"], "dec_fired_rows": self.state["dec_fired_rows"]}
@@ -901,7 +913,7 @@ class OneProcessStartToFinish(unittest.TestCase):
 
 def run_live_cycle(solver_doc=None, boot=False, tap_first_closed=6, seats=("24:370",), fired_seats=None,
                    extra=(), run_dir="", coding_items=None, mother="", report_dec=True, write_banks=False,
-                   rollback_ledger="", abort=None):
+                   rollback_ledger="", abort=None, tap_rotate_fails=()):
     """One online cycle, end to end, with only the outside world faked.
 
     A module-level driver rather than a method, because Step 8b-4 asks the same cycle with four seats, a reference
@@ -915,7 +927,7 @@ def run_live_cycle(solver_doc=None, boot=False, tap_first_closed=6, seats=("24:3
     run_dir = run_dir or os.path.join(root, "run")
     world = World(root, solver_doc=solver_doc, tap_first_closed=tap_first_closed,
                   seats=tuple(fired_seats or seats), report_dec=report_dec, out_dir=run_dir,
-                  write_banks=write_banks)
+                  write_banks=write_banks, tap_rotate_fails=tap_rotate_fails)
     argv = ["--seat", ",".join(seats), "--allow-self-hint", "--rows", "256", "--coding-set", coding,
             "--confirm-set", general, "--mother-gguf", mother, "--out-dir", run_dir]
     argv += list(extra)
@@ -1070,6 +1082,89 @@ class DoorsAnswerWithTheirOwnWords(unittest.TestCase):
         open_door = oi.idle_proof(200, fold_status(0, 0, 0, armed=1), 9_000)
         self.assertEqual(open_door["problems"], [])
         self.assertEqual(open_door["fold_armed"], 1)
+
+
+class AHandOverThatIsBusyOrSilent(unittest.TestCase):
+    """The grow box of 2027-01-01: the tap door was timing out all around a cycle, ONE window hand-over answered
+    nothing, the cycle logged `window None ... closed with None row(s):` as a normal close, and died in `int(None)`
+    with the reason reaching `state.json` as an empty string (`grow_state_8010/grow_loop.log:3124-:3131`)."""
+
+    def test_a_hand_over_that_times_out_then_answers_is_kept(self):
+        real = pilot.http_json
+        calls = []
+        try:
+            def busy_then_there(url, body=None, timeout=8.0):
+                calls.append(float(timeout))
+                if len(calls) < 3:
+                    return 0, "%s: timed out" % url, 45000
+                return 200, tap_rotate("/tmp/tap", 5, 240), 3
+            pilot.http_json = busy_then_there
+            got = oi.answer_turn("http://127.0.0.1:8010", "/v1/l8/tap", oi.tap_ask("rotate"), backoff=0.0)
+        finally:
+            pilot.http_json = real
+        self.assertTrue(got["ok"], got["problems"])
+        self.assertEqual(got["gen"], 5, "the window that answered is the window this cycle names")
+        self.assertEqual(got["turn_attempts"], 3, "three attempts, and the cycle stopped asking after them")
+        self.assertEqual(len(got["turn_notes"]), 2, "every failed attempt is written down, not swallowed")
+        self.assertEqual(got["problems"], [], "an answer that arrived is not a problem, however late it arrived")
+        self.assertTrue(all(one >= oi.TAP_TURN_TIMEOUT_S for one in calls),
+                        "one hand-over flushes two leaves: the wait has to be longer than the 45 s that timed out")
+
+    def test_a_hand_over_that_never_answers_names_the_door_instead_of_raising_typeerror(self):
+        real = pilot.http_json
+        try:
+            pilot.http_json = lambda url, body=None, timeout=8.0: (0, "%s: timed out" % url, 1000)
+            got = oi.answer_turn("http://127.0.0.1:8010", "/v1/l8/tap", oi.tap_ask("rotate"), backoff=0.0)
+        finally:
+            pilot.http_json = real
+        self.assertEqual(int(got.get("turn_attempts") or 0), int(oi.TAP_TURN_TRIES),
+                         "the patience is finite, and all of it is spent before the cycle gives up")
+        self.assertFalse(got["ok"])
+        self.assertIsNone(oi.whole_number(got.get("gen")), "nothing answered, so there is no generation to read")
+        self.assertTrue(any("never answered after %d attempt" % oi.TAP_TURN_TRIES in one and "timed out" in one
+                            for one in got["problems"]), got["problems"])
+
+    def test_no_number_is_a_fact_about_the_door_and_never_a_typeerror(self):
+        for given in (None, "", "   ", "n/a", 1.5):
+            self.assertIsNone(oi.whole_number(given), "%r is not a number this cycle may trust" % (given,))
+        for given, want in ((0, 0), ("7", 7), (3.0, 3), (12, 12)):
+            self.assertEqual(oi.whole_number(given), want, "%r names a window and must be read" % (given,))
+        with self.assertRaises(oi.HandoverLost) as lost:
+            oi.window_glob("/tap", None)
+        self.assertIn("generation None", str(lost.exception),
+                      "the sentence has to name the missing number, not just the exception type")
+        self.assertEqual(oi.window_glob("/tap", 0), "/tap/l8tap-dim*-card*.bin", "the boot's own naming still stands")
+
+    def test_a_pair_whose_hinted_hand_over_never_answers_stops_with_its_own_reason(self):
+        rc, doc, world, _run, _ = run_live_cycle(extra=["--use-reference-teacher", "--focus-failed"],
+                                                 tap_rotate_fails=(3,))
+        self.assertNotEqual(rc, 0, "a cycle that cannot name a pair window may not claim it distilled one")
+        self.assertNotIn("TypeError", json.dumps(doc), "the grow box's crash is gone from the whole run document")
+        self.assertIn("HandoverLost", str(doc.get("aborted") or ""),
+                      "the stop is a named domain failure the loop can put into its reason")
+        self.assertIn("timed out", str(doc.get("aborted") or ""), "the door's own sentence is the reason")
+        self.assertNotIn("None", doc.get("windows") or {},
+                         "an unnamed window is never filed under the name 'None' next to the real ones")
+        filed = [str(one) for one in (doc.get("windows") or {})]
+        self.assertEqual(sorted(one for one in filed if not one.startswith("unnamed")), ["0", "1", "2"],
+                         "the windows the door DID answer keep their generations")
+        self.assertTrue(any(one.startswith("unnamed (") for one in filed),
+                        "the window it could not name is still written down, under a name that says it is nameless")
+        self.assertEqual(sorted((doc.get("pairs") or {}).get("ids") or []), [],
+                         "a pair with a lost window never enters the manifest")
+        self.assertTrue(doc.get("tap_after_loss"), "the document says where the tap stands after the loss")
+        self.assertEqual(int(world.state["rotates"]), 3 + int(oi.TAP_TURN_TRIES),
+                         "the lost close was asked exactly TAP_TURN_TRIES times and no further")
+
+    def test_a_whole_pass_hand_over_that_never_answers_is_a_problem_not_a_crash(self):
+        rc, doc, _world, _run, _ = run_live_cycle(tap_rotate_fails=(2,))
+        self.assertNotEqual(rc, 0, "the hinted window is the solver's target: an unnamed one cannot be silently used")
+        self.assertNotIn("TypeError", json.dumps(doc), "no raw int(None) crash on a door that was simply busy")
+        named = list(doc.get("startup_problems") or []) + list(doc.get("problems") or [])
+        self.assertTrue(any("the hinted pass" in one and "no generation" in one for one in named), named)
+        self.assertNotIn("None", doc.get("windows") or {})
+        self.assertTrue((doc.get("distill") or {}).get("skipped"),
+                        "the solver is never handed a window this cycle cannot name")
 
 
 class FourSeatsOneCycle(unittest.TestCase):

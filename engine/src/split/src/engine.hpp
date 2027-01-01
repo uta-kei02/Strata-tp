@@ -15,6 +15,7 @@
 #include "dyn_draft.hpp"
 #include "kernels.hpp"
 #include "model.hpp"
+#include "fill_arena.hpp"   // Step 8z generalized M2: the pinned fill scratch a cold row is cut into (src/fill_arena.hpp)
 
 namespace fnx {
 
@@ -334,6 +335,27 @@ private:
     void ensure_pages_of(int lane, int n_pos);
     void release_pages();
     std::vector<CardBuf*> cb_;
+    // Step 8z generalized M2 (design A + revision 1): the pinned scratch a cold row is cut straight into, per card.
+    //
+    // Two roads seat an expert's bytes -- arena_refill (synchronous copies) and zero_hydrate (asynchronous copies,
+    // up to FNX_ZERO_BOOT_HYDRATE_ROWS x NCARD of them live at once) -- and until now both asked expert_body(), which
+    // for a row nobody has cut yet means l3_pool::ensure(): the bytes land in the pool, get copied to the card, and
+    // are released keep=false because PR #27, so the pool was a toll on this road rather than a cache for it. The
+    // 2026-12-31 grow boot is what that toll reads as: 27,942 built / 73,999 refused(building), and a third of the
+    // pool's bound spent on rows the decode will not ask for (logs/tmp/s8z_tier1_ple_oculink_probe.txt). The ring is
+    // the same bytes, cut from the same file, that no bound accounts for -- and, unlike one row of scratch, it knows
+    // which of them a transfer has not read yet (fill_arena.hpp's three states).
+    //
+    // Owned here rather than thread_local because the two roads run on different threads beside the same card: a
+    // per-thread ring would double the pinning and still need the same lock. FNX_ZB_FILL_SCRATCH=0 leaves it shut and
+    // every byte of these two functions on the road every build until now ran.
+    struct FillScratch {
+        fnx::fill::Arena arena;
+        char* buf = nullptr;   // the cudaHostAlloc the Engine owns, and frees in ~Engine after a device sync
+        bool tried = false;    // a box that cannot pin says so once, in one line, and keeps the pool road
+    };
+    FillScratch fill_[NCARD];
+    bool fill_scratch_open(int c);   // pins card c's ring the first time a cold row asks for it; false = no ring
     // f(c) for every card at once: cards after 0 on threads of their own (each with its device current), card 0 on the
     // caller's. A window's uploads and graph launch take the host ~1 ms a card: one after another, card 2 started
     // ~2.3 ms after card 0, which waited at its first ring sum

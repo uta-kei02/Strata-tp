@@ -32,12 +32,21 @@
 #include <thread>
 #include <vector>
 
+#include "../../tpopt/tp_opt.hpp"   // fnx::mem::plan_lock_two_stage: the floors-first split, in one tested place
+
 namespace fnx {
 
 struct LockPart {
     const char* name = "";
     const uint8_t* data = nullptr;
     size_t nbytes = 0;
+    // Step 8z generalized M2 (revision 2.4): the bytes this part keeps whatever the budget is. 0 -- which is every
+    // caller that has ever booted -- leaves today's arithmetic exactly as it was: the budget goes to the parts in the
+    // order they are listed and stops where the budget stops. A floor is the one exception, and it exists because
+    // that order is a trade-off with a measured history behind it (model.cpp:2030-2035: PLE first, and the note's
+    // own 2,996 tokens/s against 160 with only the token embedding locked), while an 8 GiB cap on a 27.14 GiB pair
+    // then leaves the small table -- 322.1 MiB of IQ4_XS, read one row a token -- with none of it.
+    size_t floor_bytes = 0;
     size_t locked = 0;   // bytes at the start of the part that ended up locked (filled by lock_parts)
 };
 
@@ -157,11 +166,50 @@ inline uint64_t plan_lock(const std::vector<LockPart>& parts, const LockEnv& env
     if (ram_cut) *ram_cut = ram_budget < env.limit;
     target.assign(parts.size(), 0);
     uint64_t total = 0;
-    for (size_t i = 0; i < parts.size() && budget > 0; ++i) {
-        // the pages the part touches: from its page start to its end
+    // the pages the part touches: from its page start to its end
+    std::vector<uint64_t> span(parts.size(), 0);
+    for (size_t i = 0; i < parts.size(); ++i) {
         const uintptr_t a = (uintptr_t) parts[i].data / kLockPage * kLockPage, e = (uintptr_t) parts[i].data + parts[i].nbytes;
-        const uint64_t span = e - a;
-        const uint64_t t = budget == UINT64_MAX ? span : std::min<uint64_t>(span, budget / kLockPage * kLockPage);
+        span[i] = e - a;
+    }
+    // Step 8z generalized M2 (revision 2.4): a part that named a floor keeps it whatever the budget is, and only what
+    // is left after every floor follows the prefix rule this function has always run. The split itself lives in
+    // fnx::mem::plan_lock_two_stage, so a unit test can feed the budgets of the design review's table in and read the
+    // answer without owning a machine. No part named a floor -- which is every caller until today, the 27b build's
+    // single table included -- and the loop below is the one every build until now ran, with the same numbers.
+    bool any_floor = false;
+    for (const auto& p : parts)
+        if (p.floor_bytes != 0) { any_floor = true; break; }
+    if (any_floor) {
+        std::vector<fnx::mem::LockSlice> slices(parts.size());
+        std::vector<uint64_t> delta(parts.size(), 0);
+        for (size_t i = 0; i < parts.size(); ++i) {
+            slices[i].name = parts[i].name;
+            slices[i].bytes = span[i];
+            // the floor is a length of the TABLE, and the target is a length from the table's PAGE START: the
+            // difference is the partial page the mapping starts inside, and leaving it out would lock the last byte
+            // of a fully floored table unlocked (a floor of nbytes would land on span - delta)
+            delta[i] = span[i] - (uint64_t) parts[i].nbytes;
+            const uint64_t want = (uint64_t) parts[i].floor_bytes + delta[i];
+            slices[i].floor_bytes = want < span[i] ? want : span[i];
+        }
+        std::vector<unsigned long long> got;
+        // an account with no limit at all keeps its meaning: every part gets its whole span, and the helper's page
+        // flooring costs nothing when the span is all anybody asked for
+        fnx::mem::plan_lock_two_stage(budget == UINT64_MAX ? ~0ull / 4 : budget, slices, got);
+        for (size_t i = 0; i < parts.size(); ++i) {
+            // a part's share rounds up to the page it ends inside: mlock takes a length from the page start, so a
+            // share that stopped a page short would leave the last partial page of a locked table unlocked. The
+            // overhang is under 4 KiB a part, inside the slack read_lock_env already asks for (want = ceil + a page).
+            // The delta goes inside the ceil, not outside it: a part that was handed its whole table must land on its
+            // whole span, or the floor would lock one page less than the no-floor rule locks when the money is enough
+            target[i] = got[i] == 0 ? 0 : std::min<uint64_t>(span[i], lock_page_ceil(got[i] + delta[i]));
+            total += target[i];
+        }
+        return total;
+    }
+    for (size_t i = 0; i < parts.size() && budget > 0; ++i) {
+        const uint64_t t = budget == UINT64_MAX ? span[i] : std::min<uint64_t>(span[i], budget / kLockPage * kLockPage);
         target[i] = t;
         total += t;
         if (budget != UINT64_MAX) budget -= t;

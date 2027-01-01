@@ -5,6 +5,7 @@
 #include "kernels.hpp"
 #include "l2_offload.hpp"
 #include "l2_pf.hpp"
+#include "l2_defer.hpp"   // Step 8z M3b: the same sum l2_offload.cu cuts the arena against, and Gate S's G4 grades
 #include "delta_fold.hpp"      // Step 8b-5b: dec_window_armed(), the door a decode window arms from
 #include "l2_evac_book.hpp"    // ... and FNX_PF_DELTA_SWAP, the ledger that wrote the difference down
 #include "model.hpp"
@@ -693,6 +694,40 @@ void worker() {
 }
 
 }  // namespace
+
+// Step 8z M3b (l2_defer.hpp): what open() below will ask the TIER card for, priced without touching CUDA, so
+// l2_offload.cu can hold this back BEFORE it cuts the arena. Every term is one of open()'s own cudaMalloc lines -
+// the shared window (:775-:778), the per-card expert tables (:824), the per-card batch windows (:889-:892), and the
+// folded-window tables (:214-:216) for both - and each is the tier's memory, never a card's and never pinned host
+// RAM (the `hblob` / `bh` / `mirror` allocations are host and are not priced here, and the per-card pick map at :918
+// lives on the card). Host arithmetic only, so Gate S grades the same sum through l2_defer.hpp with no card in sight.
+std::size_t deferred_bytes(const Model& m) {
+    if (env_int("FNX_L2_DEC", 1) == 0) return 0;   // the whole path refuses, so it asks nothing
+    if (NCARD < 1) return 0;
+    if (env_flag("FNX_PF_MOE_Q8")) return 0;   // open() bails before any of these lines
+    for (int l = 0; l < NL; ++l)
+        if (m.cards[0].L[(size_t) l].gu_e.s.q || m.cards[0].L[(size_t) l].down_e.s.q) return 0;   // split Q8_0 scales: open() bails
+    int ffs = 0;
+    for (int t = 0; t < NCARD; ++t) {
+        const int slice = (int) (m.cards[(size_t) t].ff1 - m.cards[(size_t) t].ff0);
+        if (slice <= 0) return 0;   // open() refuses this shape too
+        if (slice > ffs) ffs = slice;
+    }
+    const int cap_want = (int) env_int("FNX_L2_DEC_MAX", 0);
+    const int cap = (cap_want > 0 && cap_want < ROWS) ? cap_want : ROWS;
+
+    // one window per card (:854-:857) is asked for because FNX_L2_DEC_BATCH defaults on. A card that cannot pay drops
+    // the batch and takes its rounds one at a time -- but it asks BEFORE the tier can fail anywhere else, so it is
+    // priced. The folded-window tables (:215-:217) exist only for a run that arms the difference, once for the shared
+    // path and once per batch card. The composition lives in l2_defer.hpp, which l2_offload.cu reads before the arena
+    // asks for a byte and Gate S's G4 calls with the same arguments.
+    const bool batch = env_int("FNX_L2_DEC_BATCH", 1) != 0;
+    const bool fold_armed =
+        deltafold::dec_window_armed(deltafold::on(), evac::pf_delta_swap(), env_int("FNX_PF_DELTA_FOLD_DEC", 1) != 0);
+    const std::size_t fold_one = (std::size_t) ROWS * (size_t) ffs * sizeof(uint16_t) + (std::size_t) cap * sizeof(BigJob);
+    return fnx::l2defer::dec_bytes(sizeof(Blob), XQ_BYTES, (std::size_t) ROWS, (std::size_t) ffs, (std::size_t) N,
+                                   (std::size_t) NL * (std::size_t) NEXP, NCARD, batch, fold_one, fold_armed);
+}
 
 bool open(int card, Model& m, CpuMoeBox* hbox) {
     S& g = s();

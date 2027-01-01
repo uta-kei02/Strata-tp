@@ -14,6 +14,7 @@
 // a run without FNX_L2_GPU enqueues exactly what it enqueued before.
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -48,6 +49,20 @@ struct Ctx {
 };
 
 const Ctx& ctx();
+
+// Step 8z M3b: what this tier will ask the card for AFTER l2_offload.cu cut the arena's envelope, said part by
+// part so the boot can reserve the parts that are not negotiable and bound the one that is (l2_defer.hpp). These
+// are host-only arithmetic - no CUDA call, no card needed - and each one mirrors the allocation that owns its
+// bytes, so an estimate cannot quietly stop matching the cudaMalloc it stands for.
+constexpr int kDefaultPfRows = 4096;   // engine.hpp:458 / prefill.cu:2: FNX_PF_ROWS' documented default chunk
+
+// one prompt chunk's tier-side buffers at the chunk this environment will get. `max_rows_hint` is what the caller
+// would pass to setup(); when FNX_PF_ROWS is not named, *assumed comes back true and the hint is what is priced.
+std::size_t deferred_rows_bytes(const Model& m, int max_rows_hint, bool* assumed);
+// the difference fold's room: bases + basis vectors + the four entry tables, 0 with FNX_PF_DELTA_FOLD off
+std::size_t deferred_fold_bytes();
+// the tier's own run table and its NCARD x 2 x PF_PIPE_MAX expert maps
+std::size_t deferred_table_bytes();
 
 // the prompt path asks this before it changes anything
 bool use();

@@ -251,9 +251,12 @@ if(STRATA_BUILD_TESTS)
           bank_split_test l2_naturalize_test bank128_delta_test l2_swap_plan_test delta_fold_parity_test
           conv_budget_test l4_catalog_engine_test l4_bank_fill_test l4_delta_catalog_test l4_catalog_reload_test
           l5_stage_test l6_direct_test l6_idle_test l7_adopt_test zb_cluster_fill_test l8_tap_rules_test
-          zb_warm_lay_test)
+          zb_warm_lay_test generalized_m1_test generalized_m2_test lifecycle_sim_test)
     add_executable(split_${_tt} ${_sp}/tools/${_tt}.cpp)
-    target_include_directories(split_${_tt} PRIVATE ${_sp}/src ${_sp}/tools)
+    # ${_sp_quant} is engine/include: generalized_m1_test reads the host-RAM planner out of
+    # engine/src/tpopt/tp_opt.hpp, and that header reaches strata/kernels/cpu/cgroup_cpu.hpp for the cgroup's
+    # own CPU quota. Nothing in this list looked at it before; an extra include path costs the others a search.
+    target_include_directories(split_${_tt} PRIVATE ${_sp}/src ${_sp}/tools ${_sp_quant})
     target_compile_definitions(split_${_tt} PRIVATE FNX_NCARD=${_n0} FNX_27B=0)
     target_compile_features(split_${_tt} PRIVATE cxx_std_17)
     set_target_properties(split_${_tt} PROPERTIES CUDA_ARCHITECTURES OFF)

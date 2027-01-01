@@ -299,8 +299,19 @@ void off_keeps_the_table_the_load_always_had() {
 // which is how every other FNX_* knob in this engine behaves, and a length never leaves a partial window behind.
 void the_boot_keeps_its_own_numbers() {
     // ---- the pools' bound, in MiB a card (FNX_L3_CAP_MIB)
+    // Step 8z generalized M2: unset, empty and "auto" are the host RAM planner's answer, not a 4 GiB somebody
+    // guessed on one box. The four machines of the design's table (61/56 with PLE, 128/112 with PLE, 32/28 without,
+    // 64/56 without) are proved with injected snapshots in generalized_m2_test.cpp, where the numbers are the
+    // design's own; what this box can prove is the shape of the contract -- the bound is a whole number, it stays
+    // inside the 2 GiB floor and the min(24 GiB, 30%) ceiling the planner clamps to, and a caller's default is what
+    // survives only when the planner could not read /proc at all.
     ::unsetenv("FNX_L3_CAP_MIB");
-    check(fnx::seat::cold_budget_mib() == 4096, "unset, the bound is the 4 GiB a card was sized with");
+    const long long auto_bound = fnx::mem::boot_l3_cap_mib();
+    check(auto_bound > 0 && auto_bound <= 24 * 1024, "auto answers a whole bound a card, inside the 24 GiB ceiling");
+    check(fnx::seat::cold_budget_mib() == (auto_bound > 0 ? auto_bound : 4096),
+          "unset is auto: the planner's bound, or the 4 GiB a card was sized with when the box cannot be read");
+    ::setenv("FNX_L3_CAP_MIB", "auto", 1);
+    check(fnx::seat::cold_budget_mib() == (auto_bound > 0 ? auto_bound : 4096), "\"auto\" is the same answer as unset");
     ::setenv("FNX_L3_CAP_MIB", "8192", 1);
     check(fnx::seat::cold_budget_mib() == 8192, "a bound the operator set is the bound the pools get");
     ::setenv("FNX_L3_CAP_MIB", "0", 1);
@@ -312,7 +323,8 @@ void the_boot_keeps_its_own_numbers() {
     ::setenv("FNX_L3_CAP_MIB", "0x2000", 1);
     check(fnx::seat::cold_budget_mib() == 4096, "a hexadecimal value is not a whole number either");
     ::unsetenv("FNX_L3_CAP_MIB");
-    check(fnx::seat::cold_budget_mib(2048) == 2048, "a caller's own default is honoured when the variable is unset");
+    check(fnx::seat::cold_budget_mib(2048) == (auto_bound > 0 ? auto_bound : 2048),
+          "a caller's own default is the fallback auto leaves behind, and only then");
 
     // ---- what that bound is worth in the host RAM ceiling check, in GiB
     check(fnx::seat::host_budget_gib(4096, 2) == 8.0, "two cards at 4 GiB each may page-lock 8 GiB, no more");

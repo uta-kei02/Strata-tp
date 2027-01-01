@@ -27,9 +27,14 @@
 #   （未設定ならエンジンの既定のまま。classic では必ず env -u で消える）:
 #     ZB_SWAP_FLOOR_MIB -> FNX_ZB_SWAP_FLOOR_MIB     （grow でも未設定。-1 は SWAP 節を止め、数値は絶対レベル判定へ戻る）
 #     ZB_HYDRATE_ROWS   -> FNX_ZERO_BOOT_HYDRATE_ROWS（grow 既定 1024 席 / quiet boundary。エンジン既定は 64、sfnx.cpp:1396）
-#     L3_CAP_MIB        -> FNX_L3_CAP_MIB            （grow 既定 8192 MiB / 1 カード。B-1 後は Decode 専用枠で、4096 は
-#                                                       1 層 83 行 < 需要 92 行 のevict 一周（built 1.39M / dropped 1.39M）で
-#                                                       Decode に 5.35 ms/round 掛けた。8192 = 166 行/層（根拠は grow_env の注））
+#     L3_CAP_MIB        -> FNX_L3_CAP_MIB            （grow 既定 auto = fnx::mem::plan() の解（tp_opt.hpp の統一
+#                                                       プランナが、実効 ceiling から self_nonreclaimable とページ
+#                                                       キャッシュ余白 kPlanCacheKeepGiB=10.5 を引いて残った額を
+#                                                       l3_auto / ncard へ配る）。B-1 後の 8192 MiB / 1 カードという固定値は
+#                                                       56 GiB 枠の実測専用で、大容量機では枠を持て余し省 RAM 機では
+#                                                       起動ガードに弾かれた（実測 13 MiB 単位バグは
+#                                                       logs/tmp/s8z_gen_m2bugfix_gateS.txt）。auto / 整数、不正値 rc=66。
+#                                                       実既定の代入行は :551、数値撤退は L3_CAP_MIB=8192 / =4096）
 #     L2_DYN_FILE       -> FNX_L2_DYN_FILE           （grow でも未設定 = エンジン既定 1。0 にすると Step 2A のファイル昇格だけ止まる）
 #     L2_DYN_FILE_N     -> FNX_L2_DYN_FILE_N         （grow 既定 256 行 / 1 回。エンジン既定は 16 行。64 pairs の swap 実測 p50
 #                                                       7.7 ms なので 4 倍でも境界停止は約 31 ms、需要への追従を 4 倍化する）
@@ -68,7 +73,53 @@
 #                                                       上限 GiB で小数可（l2_offload.cu:2275/:2438 の env_num）。C++ 側は読めない値
 #                                                       で例外を投げ 5070 ティアその物が消える（同 :2450-2452 の "l2: card off"）
 #                                                       ので、数と範囲だけ通す）
-#   起動環境に載った FNX_* は out/run_strata_tp.sh:826 が run.json の "env" へ写すので、計画と実測の両方に残る。
+#     L2_PF_MIN_ROWS    -> FNX_L2_PF_MIN_ROWS        （grow 既定 auto。5070 ストリームは routing を追わず slot を流すため、
+#                                                       短文 pass は自分の取り分を稼げないまま 19 GiB を通す（実測:
+#                                                       69 tok の pass 5 で slot fills 6,200.3 ms / 7,368 行に対して card
+#                                                       側の切断は 3,528.0 ms / 3,084 行 = 92% が無駄。logs/tmp/
+#                                                       s8z_tier1_ple_oculink_probe.txt:14 / :19）。auto はしきい値を
+#                                                       NEXP / TOPK / 実測 p_cold から決める（l2_pf_min_rows.hpp §3.2）で、
+#                                                       0 = 無効（従来の MAXT 下限のみ）、正整数 = 手動固定。エンジン側は
+#                                                       classic（FNX_ZERO_BOOT=0）では auto にしないので既定でも 1 バイト
+#                                                       も変わらない。auto / -1 / 0..8192 以外（rc=66）
+#     ZB_FILL_SCRATCH   -> FNX_ZB_FILL_SCRATCH      （grow 既定 1（汎用化 M2・対策 A）。cold 行を l3_pool 経由でなく
+#                                                       card 専用の pinned fill scratch へ直接切るスイッチ。0 = その場で
+#                                                       従来（pool の ensure 路）へ撤退。engine 側は zero boot のときだけ
+#                                                       読む（engine.cu の zb_fill_scratch_on）ので classic は無影響）
+#     ZB_FILL_SCRATCH_MIB -> FNX_ZB_FILL_SCRATCH_MIB（grow 既定 auto = 実効 ceiling から fnx::fill::scratch_mib_auto()
+#                                                       が決める（56 GiB で 128 MiB・1 GiB 上限・行サイズはカード実値）。
+#                                                       auto / 16..1024、それ以外（rc=66）
+#     MLOCK_MAX_GIB     -> STRATA_TP_MLOCK_MAX_GIB  （grow 既定 auto。ラッパが RLIMIT_MEMLOCK として与える上限だけで、
+#                                                       auto は fnx::mem::plan の形（ceiling - pool 15% 上限 24 GiB -
+#                                                       anon 4% - 余裕 4 GiB）から bash が決める。実際にロックする量は
+#                                                       memlock.hpp:144-157 が RLIMIT と MemAvailable から決めるので、
+#                                                       上限を大きくしても枠より多くはロックしない（本機 41 GiB 上限に
+#                                                       実ロック 27.14 GiB）。MLOCK_MAX_GIB="" はラッパ既定 8 へ戻る）
+#     MEM_SWAP_MAX      -> STRATA_TP_MEM_SWAP_MAX    （grow 既定 auto = max(16, ceiling/2) を SwapTotal まで。実測の
+#                                                       8 GiB 枠は 1 マシンの推定で、probe では swap.current 7.85〜10.65
+#                                                       GiB がその枠に張り付いた（logs/tmp/
+#                                                       s8z_tier1_ple_oculink_probe.txt）。0 = swap 不可（ラッパ既定の
+#                                                       逃げ口を閉じる意味はそのままだから、明示 0 だけを尊重する））
+#     CPU_PCT           -> STRATA_TP_CPU_PCT        （grow 既定 auto = allowed CPUs から OS 2 本と card あたり 1 本の
+#                                                       manager を空けた値（50..95 へ clamp、run_strata_tp.sh §5.2）。
+#                                                       実測アンカーは 75%（allowed 26.67 の 20 本）で wait_l3 が
+#                                                       6.14 -> 2.31 ms（logs/tmp/s8z_tier1_bench.txt）。A/B は 75/85/95。
+#                                                       数値を渡せば auto を完全に無視する）
+#     L2_DEFER_CONTRACT -> FNX_L2_DEFER_CONTRACT     （grow 既定 1。tier の予約を「確保した瞬間」ではなく「稼働中
+#                                                       ずっと」の約束にする 2 段契約（src/l2_defer.hpp）。1 にすると
+#                                                       arena とその stream slot の envelope から、tier が AFTER に自分で
+#                                                       買う分（差分 fold / run table・expert maps / decode 窓 / probe /
+#                                                       runtime margin）を先に控除し、1 prompt chunk の行バッファは
+#                                                       l2_pf.cu の TierRoom が床を割らないよう bounded にする。
+#                                                       0 = 即従来（envelope は budget と同一・ログ 2 行も出ない）。
+#                                                       classic は contract_on() が false なのでこの節を通らなくても
+#                                                       1 バイトも変わらない）
+#     L2_DEFER_MARGIN_GIB -> FNX_L2_DEFER_MARGIN_GIB  （grow 既定 auto = clamp(max(0.20, 2% card), 0.20, 0.75)。
+#                                                       cublasLt の handle と algorithm cache、graph pool など、
+#                                                       「エンジンの計算が始まった後」に伸びる分の実測余白。
+#                                                       5070 で 481 MiB あった後続確保のうち名前の付いた部分以外を
+#                                                       この枠が受け持つ（logs/tmp/s8z_gen_m3_systest_report.md §6-2）。
+#                                                       auto / 0..8 の小数、それ以外 rc=66）
 #   C++ 側は読めない値を黙って既定へ戻す（env_int）か例外でティアを閉じる（env_num）ので、数で無い値はここで rc=66 ではねる。
 #   終了コード: 0 ok / 1 起動・検診の失敗 / 60 ラッパが無い / 62 grow 配置が未検証 / 64 知らない引数・start でポートが已在る / 66 実測ノブ（ZB_SWAP_FLOOR_MIB など）が数値・範囲で無い
 set -euo pipefail
@@ -95,7 +146,7 @@ LOOP_LOG="${LOOP_LOG:-$STATE_DIR/grow_loop.log}"
 TOOLS="$REPO/tools"
 PY="${STRATA_TP_PYTHON:-/run/media/utamaru/SSD-PUTU3C/strata_env/venv/bin/python3}"
 
-GROW_BIN_MD5="${GROW_BIN_MD5:-6d6f1ee1bf8e3f1d75761008e8bd7256}"    # logs/tmp/s8z_b1cfix_gateB.txt（Step 8z B-1c fix の host 側だけ。SASS は 0 行差分）
+GROW_BIN_MD5="${GROW_BIN_MD5:-4a37856c91c3dc789682304c18693ab1}"  # logs/tmp/s8z_gen_m3c_gateB.txt（Step 8z 汎用化 M3c の host 側だけ。SASS は 0 行差分）
 GROW_SEATS="${GROW_SEATS:-24:370,40:449,27:311,44:402,3:78,15:494}" # logs/tmp/s8b18_loop/live/engine_online.log で実発火
 GROW_RANK="${GROW_RANK:-1}"
 # FNX_ZB_SWAP_FLOOR_MIB の C++ 既定は Step 2A-1 で「増分判定」になった（zero_boot.hpp:478-530 の parse_swap_gate:
@@ -133,7 +184,34 @@ GROW_KNOBS=(FNX_ZERO_BOOT FNX_ZERO_BOOT_HYDRATE FNX_ZERO_BOOT_HYDRATE_ROWS FNX_Z
             FNX_L4_CATALOG FNX_L4_CATALOG_RELOAD FNX_L4_CATALOG_RELOAD_ALLOW_LIST
             L8B2_OUT ZB128_L8_OUT ZB128_HDD ZB128_BANK_SPLIT ZB128_L7_ADOPT
             FNX_PF_TIMING FNX_PF_ROWS FNX_LOAD_TRACE FNX_L3_CHUNK_MIB FNX_PF_PASS FNX_L2_GIB
+            # 汎用化 M3（レビュー前ドラフト）: 4 本柱のうち l3_pool 両端・5070 reserve・L2 動的入替保護の名前。
+            # grow 専用なのでここへ載せる = switch classic と自動フォールバックの両方で必ず env -u される。
+            FNX_ZB_PF_SEED FNX_L3_DROP_PROMOTED FNX_L2_DYN_SHAPE FNX_L2_DYN_MIN_GAIN_PT
+            FNX_L2_DYN_SHAPE_REF_TOKENS FNX_L2_EXTERNAL_RESERVE_GIB FNX_L2_RESERVE_GIB
+            FNX_L2_DEFER_CONTRACT FNX_L2_DEFER_MARGIN_GIB
             STRATA_SOLVER_PYTHON CUDA_LAUNCH_BLOCKING)
+
+# classic へ渡さない物は GROW_KNOBS では足りない（2026-12-31 の Step 1 実測で、grow 起動の 11.5 s 失敗から自動
+# フォールバックした 8010 が、同じ環境変数を道連れにしてもう一度落ちた: logs/tmp/
+# s8z_tier1_ple_oculink_probe.txt:35 の exit=1 と :49 のフォールバック失敗）。計装ノブ（内訳を出すと Prefill が
+# 暗くなる）と、ラッパ側が同名 env で読む実測値（MLOCK / SWAP / CPU 配分）まで同じ账号で消す。switch classic と
+# 自動フォールバックは start_classic() の 1 本を通るので、ここが 1 箇所であれば両方に効く。
+CLASSIC_STRIP=("${GROW_KNOBS[@]}"
+                FNX_ZB_DRAIN FNX_ZB_DRAIN_FLOOR_MIB FNX_L2_PF_TIMING FNX_L2_PF_MIN_ROWS
+                FNX_ZB_FILL_SCRATCH FNX_ZB_FILL_SCRATCH_MIB FNX_ZB_SEAT_SLACK_ROWS FNX_ZB_PF_CUT_HOST
+                FNX_MLOCK_ORDER FNX_MLOCK_TOK_MIN_MIB
+                FNX_DEC_PROF FNX_DEC_PROF_EVERY FNX_DEC_STATS FNX_DEC_STATS_EVERY
+                STRATA_TP_MLOCK_MAX_GIB FNX_MLOCK_MAX_GIB STRATA_TP_MEM_SWAP_MAX STRATA_TP_MEM_CAP_GIB
+                STRATA_TP_HOST_RAM_GIB STRATA_TP_CPU_PCT FNX_CPU_PCT STRATA_TP_L2_PF_TIMING
+                STRATA_TP_DEC_PROF STRATA_TP_DEC_PROF_EVERY STRATA_TP_DEC_STATS STRATA_TP_DEC_STATS_EVERY
+                # Gate S (S-2) が 3 層契約テストで検えた漏れ。grow のランチャーは conf の MEM_CAP_GIB を自分で解決して
+                # FNX_RAM_LIMIT_GB / FNX_RAM_MARGIN_GIB / FNX_RAM_MIN_GIB を export する（out/run_strata_tp.sh:720 / :743）
+                # が、classic のランチャーは RAM 系を一切設定しない（out/run_strata_prod_8010.sh にその名前が無い）。
+                # つまりフォールバックが grow の解決値を連れて行くと、classic は conf と違う上限で起動する。大容量機で
+                # auto が 112 を解いた日にそれが起こる。現行 conf は 56 / 4.0 / 6.0 で、それは engine 既定と同一の値
+                # （model.cpp:2402 / :2425 / :2426）なので、strip しても本番 classic の起動は 1 バイトも変わらない。
+                FNX_RAM_LIMIT_GB FNX_RAM_MARGIN_GIB FNX_RAM_MIN_GIB
+                STRATA_TP_RAM_MARGIN_GIB STRATA_TP_RAM_MIN_GIB)
 
 DRY=0
 SAY_PREFIX="[ctl8010]"
@@ -172,14 +250,24 @@ post_status() {   # post_status <path> -> JSON 1 行
     curl -s -m 20 -X POST -H 'content-type: application/json' -d '{"action":"status"}' \
         "http://127.0.0.1:$PROD_PORT$1" 2>/dev/null || printf '{}'
 }
-wait_health() {   # wait_health <limit_s> -> 200 なら 0
-    local limit="$1" t0 now code
+# wait_health <limit_s> [watch_pid] -> 200 なら 0。第 2 引数を渡すと、その pid が消えた時点で待打ちにする。
+# 待打ち無しの待ち切りは Step 1 実測で露呈した: launcher は 11.5 s で exit=1 に死んだのに wait_health は
+# GROW_HEALTH_WAIT_S の 900 s を待ち切り（logs/tmp/s8z_tier1_ple_oculink_probe.txt:35）、その 15 分あいだ 8010 は
+# 止まったまま、自動フォールバックも同じ環境変数で道連れに失敗した（同 :49）。/proc から居なくなっている pid の
+# 返事を health に聞いても無駄なので、健康確認の上限（limit）はそのままに、死ぬ方はすぐに返す。
+wait_health() {
+    local limit="$1" watch="${2:-}" t0 now code tries=0
     t0="$(date +%s)"
     while :; do
         code="$(health_code)"
         [ "$code" = "200" ] && return 0
+        if [ -n "$watch" ] && ! alive "$watch"; then
+            say "health: ${code} / 起動した pid=$watch はもう居ません（${tries} 回の検査で打ち切り）"
+            return 1
+        fi
         now="$(date +%s)"
         [ $((now - t0)) -ge "$limit" ] && { say "health: ${code}（${limit} s 待った）"; return 1; }
+        tries=$((tries + 1))
         sleep 5
     done
 }
@@ -307,10 +395,22 @@ grow_fold_src() {
 # 実測ノブは 1 対 1 で名前を写すだけ（運用者名前 -> engine 名前）で、未設定ならエンジンの既定に触れない。
 # 数で無い値は C++ 側が黙って既定へ戻す（zero_boot.hpp:196-208 の env_int と同じ理屈）ので、typo が実測へ
 # 混ざらないようここで fail-closed に拒否する。bit は 0 / 1 のスイッチ専用（2 以上の値も拒否する）。
-bench_knob() {   # bench_knob <運用者名前> <engine 名前> <int|bit|num> [下限] [上限]
+bench_knob() {   # bench_knob <運用者名前> <engine 名前> <int|bit|num|numauto> [下限] [上限]
     local op="$1" eng="$2" mode="${3:-int}" lo="${4:-}" hi="${5:-}" raw bad
     raw="${!op-}"
     [ -n "$raw" ] || return 1
+    # numauto（レビュー 4）: 小数を許したまま `auto` を通す mode。FNX_L2_RESERVE_GIB は engine 側が env_num で読む
+    # 小数ノブなので、既存の autoword（整数しか通さない）へ載せると `1.5` という正当な宣言を 66 で弾く。
+    # `auto` は即通し、数値は下の num 検査（10 進・範囲）へそのまま落ちる。0 は「宣言なし」の意味には使わない
+    # （宣言なしは auto の一語。C++ 側 l2_reserve.hpp の三状態と同じ契約）。
+    if [ "$mode" = numauto ]; then
+        case "$raw" in
+            auto|AUTO) GROW_ENV+=("$eng=$raw")
+                       say "grow bench knob: $eng=$raw（$op で設定済み = 宣言なし、式がカードと床から決める）"
+                       return 0 ;;
+        esac
+        mode=num
+    fi
     if [ "$mode" = num ]; then
         # 小数ノブ（FNX_L2_GIB）。C++ 側は env_num で読めない値を例外にし、その例外がティアごと閉じる
         # （l2_offload.cu:2436-2452）ので、ここで 10 進の形だけ通す。符号なし = 正の量という意味。
@@ -322,6 +422,26 @@ bench_knob() {   # bench_knob <運用者名前> <engine 名前> <int|bit|num> [�
             *) : ;;                                              # 整数形も数値として認める（8 = 8.0）
         esac
     else
+        # auto 系（FNX_L2_PF_MIN_ROWS）: "auto" / "-1" は「エンジンがモデル実測から決める」という意味の文字列なので、
+        # 数値扱いする前に通す。数値を渡したときは通常の int として下の範囲検査へ落ちる（0 = 無効、正整数 = 手動固定、
+        # C++ 側は読めない値を auto へ倒して 1 行言うが、typo はここで止めるのがこの運用の流儀）。
+        if [ "$mode" = auto ]; then
+            case "$raw" in
+                auto|AUTO|-1) GROW_ENV+=("$eng=$raw")
+                              say "grow bench knob: $eng=$raw（$op で設定済み）"
+                              return 0 ;;
+            esac
+        fi
+        # 汎用化 M2 の auto 系（STRATA_TP_MLOCK_MAX_GIB / MEM_SWAP_MAX / CPU_PCT / FNX_ZB_FILL_SCRATCH_MIB）は
+        # 「機械に聞く」が auto の一語だけ。-1 はラッパ側（run_strata_tp.sh:593 以降）で数値検査に落ちる無意味な
+        # 形なので、ここではめずに 66 で返す（int の撤退意味は上の mode=auto 側に残してある）。
+        if [ "$mode" = autoword ]; then
+            case "$raw" in
+                auto|AUTO) GROW_ENV+=("$eng=$raw")
+                           say "grow bench knob: $eng=$raw（$op で設定済み）"
+                           return 0 ;;
+            esac
+        fi
         case "$raw" in
             ''|*[!0-9-]*) die "$op=$raw は整数でありません" 66 ;;
         esac
@@ -347,6 +467,20 @@ bench_knob() {   # bench_knob <運用者名前> <engine 名前> <int|bit|num> [�
     GROW_ENV+=("$eng=$raw")
     say "grow bench knob: $eng=$raw（$op で設定済み）"
     return 0
+}
+
+# 運用者は短縮名（MLOCK_MAX_GIB 等）ではなく、ラッパが読む正式名 STRATA_TP_* / FNX_* の方で先に値を渡すことがある。
+# 2026-12-31 の実機 A/B がそれを実測した: STRATA_TP_MLOCK_MAX_GIB=24 / STRATA_TP_CPU_PCT=75 で起動した
+# m1m2_24_6144 が、短縮名が未設定というだけで grow 既定の auto を同じ名前にもう一度載せて上書きした
+# （logs/tmp/s8z_gen_m1m2_live_ab.txt の PLAN 行に MLOCK=auto / CPU_PCT=auto）。短縮名が未設定のときだけ、
+# 既に環境へ在る正式名を継承して auto を出さない。短縮名を明示的に空にしたときは従来どおり非載のまま。
+prefer_named() {   # prefer_named <短縮名> <launcher / engine が読む名前>
+    local short="$1" eng="$2" have
+    [ -z "${!short+x}" ] || return 0                          # 短縮名が在る（空も含む）-> そのままが正
+    have="${!eng-}"
+    [ -n "$have" ] || return 0                                # 正式名も未設定 -> 呼び出し側の既定へ
+    printf -v "$short" '%s' "$have"
+    defaulted+=("$short<=$eng=$have（正式名を継承）")
 }
 
 grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実行がズレてはいけない）
@@ -407,7 +541,14 @@ grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実
     #     詰まり、GGUF 側のページキャッシュを押し出した（logs/tmp/s8z_prefill_and_tier_fill_audit.md sec.2）ので採らない。
     #   * 運用者は同名 env で上書き可（`L3_CAP_MIB=4096` で B-1 直後の値へ）、明示的に空にすればエンジン既定（4,096、
     #     zero_boot.hpp:196-209）へ戻る。
-    if [ -z "${L3_CAP_MIB+x}" ]; then L3_CAP_MIB=8192; defaulted+=(L3_CAP_MIB=8192); fi
+    # grow 既定を auto にするのは、この数を机が答えられるようになったから（汎用化 M2: engine 側の
+    # fnx::cold_budget_mib() が未設定 / auto で fnx::mem::plan() の l3_auto / ncard を返す。
+    # engine/src/split/src/zero_boot.hpp:198-221）。8,192 は 2026-12-31 の実測で「4,096 では Decode に足りない」と
+    # 決まった後の手で決めた数で、61 GiB 机の 56 GiB 枠では planner が同じ 12 GiB total（6 GiB/card）を答える
+    # （logs/tmp/s8z_gen_m1m2_live_ab.txt の m1m2_24_6144 起動の plan 行 "l3 12.0 total = 6.00/card"）。
+    # 撤退は同名で数値を渡す（`L3_CAP_MIB=8192` で B-1 後の値へ、`L3_CAP_MIB=4096` でさらに一格）。
+    prefer_named L3_CAP_MIB FNX_L3_CAP_MIB
+    if [ -z "${L3_CAP_MIB+x}" ]; then L3_CAP_MIB=auto; defaulted+=(L3_CAP_MIB=auto); fi
     # FNX_L2_DYN_FILE_N: 64 行 -> 256 行 / 1 回。L1 の 12,228 席を除外した 5070 昇格候補は約 9,258 行/card あり、64 行/look
     # （FNX_L2_DYN_MIN_PICKS = 16,384 picks）ではドメイン適応が一周しないまま cover% p50 16.8% で張り付いた
     # （logs/tmp/s8z_post_b1b4_gap_audit.md 3: 31,318 decode round を走って其の侭）。swap 1 件の実測 p50 は 7.7 ms
@@ -422,7 +563,9 @@ grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実
     # boundary 停止は約 31-34 ms = round 単価と同オーダー。 FILE_N と同じ 256 に揃えて、初めて 256 行が動く。
     if [ -z "${L2_DYN_N+x}" ]; then L2_DYN_N=256; defaulted+=(L2_DYN_N=256); fi   # エンジン既定 64 pairs -> 256 pairs / 1 回
     bench_knob ZB_HYDRATE_ROWS FNX_ZERO_BOOT_HYDRATE_ROWS int || true
-    bench_knob L3_CAP_MIB FNX_L3_CAP_MIB int || true
+    # autoword: "auto" は上の通り planner へ渡す正当な語。数値は範囲を切らない（エンジン側が負を「枠なし」に読む
+    # zero_boot.hpp:220 の意味を保つためで、読めない語は従来の int 検査と同じ 66 で返る）。
+    bench_knob L3_CAP_MIB FNX_L3_CAP_MIB autoword || true
     bench_knob L2_DYN_FILE FNX_L2_DYN_FILE bit || true
     bench_knob L2_DYN_FILE_N FNX_L2_DYN_FILE_N int || true
     bench_knob L2_DYN_N FNX_L2_DYN_N int || true
@@ -454,6 +597,118 @@ grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実
     if [ -z "${PF_PASS+x}" ]; then PF_PASS=4; defaulted+=(PF_PASS=4); fi   # ラッパ既定 2 -> 4 pass / Prefill（実測比 -16〜25%）
     bench_knob PF_PASS FNX_PF_PASS int 1 8 || true
     bench_knob L2_GIB FNX_L2_GIB num 1 16 || true
+    # FNX_L2_PF_MIN_ROWS（Step 8z 汎用化 M1）: pass が短すぎると 5070 が自分で流す分を稼げないので、その線を
+    # モデル実測（NEXP / TOPK と、この run の p_cold）から引く。grow 既定は auto で、0 にすると従来の MAXT 下限
+    # だけ、正整数で手動固定。しきい値の根拠その物は l2_pf_min_rows.hpp と engine の 1 行ログが出す
+    # （"fnx: l2pf: short-pass gate auto: rows<102 streams nothing (...)"）。classic はこのノブを auto にしない
+    # （FNX_ZERO_BOOT=0 では gate 0）ので、switch classic では CLASSIC_STRIP が必ず env -u で消す。
+    if [ -z "${L2_PF_MIN_ROWS+x}" ]; then L2_PF_MIN_ROWS=auto; defaulted+=(L2_PF_MIN_ROWS=auto); fi
+    bench_knob L2_PF_MIN_ROWS FNX_L2_PF_MIN_ROWS auto 0 8192 || true
+    # ---------------------------------------------------------------- Step 8z 汎用化 M2（RAM 系・自動配分）
+    # FNX_ZB_FILL_SCRATCH（対策 A）: cold 行を l3_pool の ensure() ででなく card 専用の pinned ring へ直接切る。
+    # grow 起動の実測が 27,942 built / 73,999 refused(building) で、その大半が「座らせた行の host 複製」だった
+    # （logs/tmp/s8z_tier1_ple_oculink_probe.txt）。ring の寿命保証（未完了 DMA を fence/settle で見分ける）は
+    # engine/src/split/src/fill_arena.hpp に実装し、Gate A で TSan 0・同期版/非同期版のバイト一致を検証済み。
+    # 0 はその場で pool 路へ戻る撤退スイッチ（classic はもともと pool 路なので無影響）。
+    if [ -z "${ZB_FILL_SCRATCH+x}" ]; then ZB_FILL_SCRATCH=1; defaulted+=(ZB_FILL_SCRATCH=1); fi
+    bench_knob ZB_FILL_SCRATCH FNX_ZB_FILL_SCRATCH bit || true
+    # 枠の大きさは auto（= scratch_mib_auto(ceiling)：56 GiB で 128 MiB）。行サイズはカード実値から取る
+    # （gu_e_stride + down_e_stride）ので、スロット数は 128 MiB / 1,086,208 B = 123 を hydrate 1 バッチの
+    # FNX_ZERO_BOOT_HYDRATE_ROWS（既定 64、sfnx.cpp:1396）で頭打ちにした 64 になる = 1 バッチでは空が回らない。
+    if [ -z "${ZB_FILL_SCRATCH_MIB+x}" ]; then ZB_FILL_SCRATCH_MIB=auto; defaulted+=(ZB_FILL_SCRATCH_MIB=auto); fi
+    bench_knob ZB_FILL_SCRATCH_MIB FNX_ZB_FILL_SCRATCH_MIB autoword 16 1024 || true
+    # 机の RAM 配分 3 本（auto は run_strata_tp.sh §5.2 の式で機械が答え、数値を渡せば auto は消える）。
+    # grow 既定を auto にするのは、この 3 つが「設定」ではなく「机の実測値」だから（MLOCK 8 / SWAP 8 / CPU 50 は
+    # 2026-12 の 1 台の machine が欲しがった数字）。実ロックは engine 側 fnx::mem::plan() が table 実測から決める
+    # （logs/tmp/s8z_generalized_design_spec.md 改訂 2）で、ここが渡すのは RLIMIT_MEMLOCK の上限だけ。
+    prefer_named MLOCK_MAX_GIB STRATA_TP_MLOCK_MAX_GIB
+    if [ -z "${MLOCK_MAX_GIB+x}" ]; then MLOCK_MAX_GIB=auto; defaulted+=(MLOCK_MAX_GIB=auto); fi
+    bench_knob MLOCK_MAX_GIB STRATA_TP_MLOCK_MAX_GIB autoword 0 512 || true
+    prefer_named MEM_SWAP_MAX STRATA_TP_MEM_SWAP_MAX
+    if [ -z "${MEM_SWAP_MAX+x}" ]; then MEM_SWAP_MAX=auto; defaulted+=(MEM_SWAP_MAX=auto); fi
+    bench_knob MEM_SWAP_MAX STRATA_TP_MEM_SWAP_MAX autoword 0 512 || true
+    # CPU_PCT の auto は 87（allowed 32 から OS 2 + manager 2 を空けた値）。75% 実測（wait_l3 6.14 -> 2.31 ms）の
+    # 形をそのまま一般化したものなので、A/B を戻したいときは CPU_PCT=75 と同名 env で渡す。
+    prefer_named CPU_PCT STRATA_TP_CPU_PCT
+    if [ -z "${CPU_PCT+x}" ]; then CPU_PCT=auto; defaulted+=(CPU_PCT=auto); fi
+    bench_knob CPU_PCT STRATA_TP_CPU_PCT autoword 10 100 || true
+    # ceiling 自体は触らない（auto にすると 92% MemTotal = 本機 56 GiB で現値と同額になるが、本番の枠は運用者の
+    # 宣言なので既定では立てず、明示されたときだけ通す）。
+    prefer_named MEM_CAP_GIB STRATA_TP_MEM_CAP_GIB
+    bench_knob MEM_CAP_GIB STRATA_TP_MEM_CAP_GIB autoword 1 4096 || true
+    # FNX_ZB_SEAT_SLACK_ROWS（M2-fix）: stage / overflow の席約束の先に行何個分だけマッピングを残すか。既定は
+    # エンジン側 1 行（zero_boot.hpp の seat_slack_bytes）。0 が「制約と同一のバイト数」への撤退で、64 まで。
+    # grow 既定では立てない（エンジン既定が既に安全側）ので、明示されたときだけ 0..66 の fail-closed で通す。
+    bench_knob ZB_SEAT_SLACK_ROWS FNX_ZB_SEAT_SLACK_ROWS int 0 64 || true
+    # FNX_ZB_PF_CUT_HOST（汎用化 M2-bugfix・Bug B）: FNX_ZB_PF_DIRECT の host 切断が「どこへ」席を置くか。
+    # 既定 1（エンジン側 zero_boot.hpp:zb_pf_cut_host）= stage を page-locked + mapped の host RAM に置く。
+    # host が書けるのは host RAM だけなのに、stage は palloc<char>() = cudaMalloc の device 席だった
+    # （engine/src/split/src/prefill.cu:1354 / pf_common.cuh:46-65）。p.cold[l] が初めて非空になった
+    # 2027-01-01 の 8010 は pass 5（69 rows・layer 0 が 108 行 hand-back）の直後に
+    # "killed by signal 11" で死んだ（grow_8010.log:22413 / strata-tp.log:34246-34251）。
+    # 0 にすると device stage + 冷 pool 路（= FNX_ZB_PF_DIRECT 導入前そのままの道）への 1 秒撤退。
+    # grow 既定では立てない（エンジン既定が既に 1）ので、明示されたときだけ 0/1 の fail-closed で通す。
+    bench_knob ZB_PF_CUT_HOST FNX_ZB_PF_CUT_HOST bit || true
+    # ---------------------------------------------------------------- Step 8z 汎用化 M3（レビュー前ドラフト）
+    # FNX_ZB_PF_SEED（柱 2）: pass がもう読み終えた cold 行を、空き枠があるときだけ l3_pool へ植え付ける
+    # （l3_pool.hpp::seed_if_room。追い出しは絶対にしないので dropped は増えない）。汎用化 M2 の FillArena
+    # 分離で built 32,680 -> 7,142 / dropped 25,314 -> 0 は Achieve したが、そのせいで Decode 開始時の
+    # pool が 0 ready の空になった（v3 実測: 初回窓 wait_l3 17.06 ms・温窓 10.16 ms、
+    # logs/tmp/s8z_gen_m1m2_live_ab_v3.txt の decprof）。0 が 1 秒撤退（M2 のまま）。
+    if [ -z "${ZB_PF_SEED+x}" ]; then ZB_PF_SEED=1; defaulted+=(ZB_PF_SEED=1); fi
+    bench_knob ZB_PF_SEED FNX_ZB_PF_SEED bit || true
+    # FNX_L3_DROP_PROMOTED（柱 2 の逆側）: VRAM L1 や 5070 の resident へ昇格した行の host 複製を、pin 中席を
+    # 絶対に離さず枠だけ回収する（l3_pool.hpp::drop_if_unpinned -> drop_locked の Dekker 対で再検査）。
+    # 昇格行の pool 複製は「誰も頼めない行にlocked RAM を食わせる」状態なので、枠は次の cold 行へ返す。
+    if [ -z "${L3_DROP_PROMOTED+x}" ]; then L3_DROP_PROMOTED=1; defaulted+=(L3_DROP_PROMOTED=1); fi
+    bench_knob L3_DROP_PROMOTED FNX_L3_DROP_PROMOTED bit || true
+    # FNX_L2_DYN_SHAPE（柱 4）: 1 look の re-lay を「その look が実際に持つ証拠量」で絞る
+    # （l2_dyn_shape.hpp: pairs = DYN_N * min(1, picks / FNX_L2_DYN_MIN_PICKS)、cover 改善が
+    # FNX_L2_DYN_MIN_GAIN_PT（既定 0.5 pt）に届かない look は発車前に取りやめ）。v3 実測で 70 token の
+    # 短文プローブが 249 pairs を動かして直後の長文 Codex の L2 ヒットを 10.1% まで落とした
+    # （同ログ :132-:133 前後の l2: dyn: swap 行）。純長文（証拠 100%）では従来と同一、0 が撤退。
+    if [ -z "${L2_DYN_SHAPE+x}" ]; then L2_DYN_SHAPE=1; defaulted+=(L2_DYN_SHAPE=1); fi
+    bench_knob L2_DYN_SHAPE FNX_L2_DYN_SHAPE bit || true
+    bench_knob L2_DYN_MIN_GAIN_PT FNX_L2_DYN_MIN_GAIN_PT num 0 25 || true
+    # 証拠量の基準になる「長いターン」の行数（既定 2048）。picks は rows x TOPK x NL で数えられる
+    # （l2_offload.cu:3852-3856）ので、この 1 本の行数からモデルごとに自動スケールする。未宣言 = エンジン既定。
+    bench_knob L2_DYN_SHAPE_REF_TOKENS FNX_L2_DYN_SHAPE_REF_TOKENS int 1 4194304 || true
+    # 5070 の reserve（柱 4 の SSOT）。engine 側は l2_reserve.hpp の 1 本の式で決める:
+    #   reserve = clamp(max(1.0, 10% total, external, named), 0.5, 25% total)
+    # named = FNX_L2_RESERVE_GIB（運用者の宣言、縮小はされない）、external = FNX_L2_EXTERNAL_RESERVE_GIB。
+    # external は未指定なら GROW_FREE_MIB_FLOOR（オンライン成長ループ l8b2_idle_loop.py --free-mib-floor 1536）
+    # から 1 本化する。これまで l2_pf.cu:613 は 2.0 GiB をハードコードで上書きしていたので、運用者の
+    # FNX_L2_RESERVE_GIB は効いていなかった（v3 実測: 5070 空き 1,699 MiB が tier に届かなかった）。
+    # FNX_L2_RESERVE_GIB の grow 既定は auto（レビュー 4 の正式契約）。「誰も number を宣言していない」という意味を
+    # 0 に担わせないので、運用者が 0 と書いたときはそれ自体が宣言として通る（engine 側 l2_reserve.hpp::named_gib が
+    # auto / 未設定 / 数値の三状態を区別し、classic の未設定は従来の 2.0 のまま）。12 GiB の 5070 では
+    # max(1.0, 1.2, 1.5) = 1.5 GiB になり、成長ループの床 1,536 MiB とエンジン予約が同じ 1 本になる
+    # （従来は engine 既定 2.0 GiB が external より常に大きく、5070 の空き 1,699 MiB に tier が手を伸ばせなかった）。
+    # classic はこの節を通らないのでエンジン既定 2.0 のまま = 1 バイトも変わらない。
+    if [ -z "${L2_RESERVE_GIB+x}" ]; then L2_RESERVE_GIB=auto; defaulted+=(L2_RESERVE_GIB=auto); fi
+    bench_knob L2_RESERVE_GIB FNX_L2_RESERVE_GIB numauto 0 16 || true
+    bench_knob L2_EXTERNAL_RESERVE_GIB FNX_L2_EXTERNAL_RESERVE_GIB num 0 16 || true
+    if [ -z "${L2_EXTERNAL_RESERVE_GIB+x}" ] || [ -z "${L2_EXTERNAL_RESERVE_GIB}" ]; then
+        # 1,536 MiB -> 1.500 GiB（l2_reserve.hpp の gib_from_mib と同じ割り算）。成長ループの「空いていなければならない
+        # 床」と engine の「空けておく予約」が 2 個の別数であることが、予約が予約でなくなる原因だった。
+        _ext_res="$(awk -v m="${GROW_FREE_MIB_FLOOR:-0}" 'BEGIN { printf "%.3f", (m+0 > 0) ? m / 1024.0 : 0 }')"
+        GROW_ENV+=("FNX_L2_EXTERNAL_RESERVE_GIB=${_ext_res}")
+        defaulted+=("L2_EXTERNAL_RESERVE_GIB=${_ext_res}（GROW_FREE_MIB_FLOOR=${GROW_FREE_MIB_FLOOR} から）")
+    fi
+    # ---------------------------------------------------------------- Step 8z M3b（実戦システムテスト §6-2 の根治）
+    # tier の「予約」は確保した瞬間の事実ではなく、稼働し続けている間の約束でなければならない。8010 は
+    # 起動ログで reserve 1.50 GiB（:41899）と arena 6.50 GiB（:41901）を宣言した後に、自分の run table・expert
+    # maps・差分 fold・decode 窓・probe を同じカードへ順に載せ、稼働後の実空きは 1,174 MiB になった
+    # （床 1,536 MiB より 362 MiB 少ない）。成長ループ（l8b2_idle_loop.py --free-mib-floor 1536）はその床を
+    # 見るので、以後蒸留を断り続けた。内訳は src/l2_defer.hpp の先頭に一次行番号で書いてある。
+    # FNX_L2_DEFER_CONTRACT=1 は arena と stream slot の envelope からその後続確保を先に控除する（交渉できない分）。
+    # 1 prompt chunk の行バッファだけは「小さくても動く」ので予約せず、l2_pf.cu の TierRoom が床を割る ask を
+    # 拒否する（小さい chunk が答える = 稼働中の観測が止まるよりマシ）。0 にした瞬間に envelope は budget と
+    # 同一になり、ログ 2 行（two-tier contract / settled）も消える = 1 秒撤退。classic は zero_boot() が off なので
+    # contract_on() が false、このノブが載っていても載っていなくても挙動・バイト・ログとも従来と同一。
+    if [ -z "${L2_DEFER_CONTRACT+x}" ]; then L2_DEFER_CONTRACT=1; defaulted+=(L2_DEFER_CONTRACT=1); fi
+    bench_knob L2_DEFER_CONTRACT FNX_L2_DEFER_CONTRACT bit || true
+    bench_knob L2_DEFER_MARGIN_GIB FNX_L2_DEFER_MARGIN_GIB numauto 0 8 || true
     if [ ${#defaulted[@]} -gt 0 ]; then
         say "grow 既定（運用者の同名 env で上書き、明示的に空にすればエンジン既定へ戻る）: ${defaulted[*]}"
     fi
@@ -511,7 +766,7 @@ start_grow() {
         ${extra[@]+"${extra[@]}"} >>"$GROW_LOG" 2>&1 &
     local pid="$!"; printf '%s\n' "$pid" >"$GROW_PID"
     say "grow 起動: launcher pid=$pid / ログ -> $GROW_LOG"
-    if ! wait_health "$GROW_HEALTH_WAIT_S"; then
+    if ! wait_health "$GROW_HEALTH_WAIT_S" "$pid"; then
         say "grow 起動失敗: 直後のログ末尾"
         tail -n 12 "$GROW_LOG" 2>/dev/null | sed 's/^/    | /' || true
         return 1
@@ -535,7 +790,7 @@ start_classic() {
     local no_loop="$1" port_arg=(--port "$PROD_PORT")
     [ "$PROD_PORT" = "8010" ] && port_arg=()          # 既定のときは logs/prod_8010.opts の復旧慣例を生かす
     local strip=() k
-    for k in "${GROW_KNOBS[@]}"; do strip+=(-u "$k"); done
+    for k in "${CLASSIC_STRIP[@]}"; do strip+=(-u "$k"); done
     say "classic: $CLASSIC_HOME / conf $CLASSIC_CONF"
     say "PLAN: env ${strip[*]} STRATA_TP_HOME=$CLASSIC_HOME STRATA_TP_CONF=$CLASSIC_CONF $PROD_LAUNCHER --daemon ${port_arg[*]-}"
     if [ "$DRY" = 1 ]; then
@@ -544,10 +799,16 @@ start_classic() {
         return 0
     fi
     [ -x "$PROD_LAUNCHER" ] || die "ラッパがありません: $PROD_LAUNCHER" 60
+    # 起動に成功したときだけ pidfile が書き換わるので、「前回の pid」と比べられるあいだだけ wait_health に渡す。
+    # 書き換えられていないなら（wrapper が自前の子を残して抜けた等）従来どおり待ち切りだけに頼る。
+    local old_cpid="" new_cpid="" cpid=""
+    old_cpid="$(pid_from_file "$PROD_PID" 2>/dev/null || true)"
     env "${strip[@]}" STRATA_TP_HOME="$CLASSIC_HOME" STRATA_TP_CONF="$CLASSIC_CONF" \
         "$PROD_LAUNCHER" --daemon ${port_arg[@]+"${port_arg[@]}"}
     say "classic 起動: $(cat "$PROD_PID" 2>/dev/null || echo pidfile 未読)"
-    if ! wait_health "$GROW_HEALTH_WAIT_S"; then return 1; fi
+    new_cpid="$(pid_from_file "$PROD_PID" 2>/dev/null || true)"
+    if [ -n "$new_cpid" ] && [ "$new_cpid" != "$old_cpid" ]; then cpid="$new_cpid"; fi
+    if ! wait_health "$GROW_HEALTH_WAIT_S" "$cpid"; then return 1; fi
     say "health: 200"
     save_route classic
     [ "$no_loop" = 1 ] || say "classic では成長ループを起動しません（差分のない母艦だから）"
