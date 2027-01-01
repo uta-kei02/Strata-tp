@@ -87,6 +87,22 @@ void check(bool ok, const std::string& what) {
 
 bool nearg(double got, double want) { return got > want - 0.011 && got < want + 0.011; }
 
+// The receipt, read back label by label. line() builds ONE sentence with snprintf, and snprintf counts placeholders
+// rather than labels: the live grow boot of stage c4aece7d printed every number from "one prompt chunk" onwards one
+// slot to the left of the label it belongs to (grow_state_8010/strata-tp.log:44767 -- "one prompt chunk 0.23 GiB,
+// runtime margin 9.11 GiB ... the arena and its slots take 9.76 of the 1.50 GiB envelope and 0.16 GiB is still free"),
+// and nothing anywhere said so, because both orders hand snprintf the same 12 doubles in the same 12 types. So what
+// gets graded here is the number that STANDS UNDER EACH LABEL: a one-slot shift puts a different value there.
+// Nothing is re-derived -- every want below is a value production itself computed in the same block that prints it.
+bool printed_as(const std::string& printed, const char* label, double want, int decimals) {
+    const std::size_t at = printed.find(label);
+    if (at == std::string::npos) return false;
+    char want_txt[32];
+    std::snprintf(want_txt, sizeof(want_txt), "%.*f", decimals, want);
+    const char* p = printed.c_str() + at + std::strlen(label);
+    return std::strncmp(p, want_txt, std::strlen(want_txt)) == 0;
+}
+
 const double kMib = 1048576.0;
 
 // ------------------------------------------------------------------ the box and the model, as measured
@@ -1585,6 +1601,39 @@ void g4_the_boot_that_died_at_hc_read() {
     check(fnx::l2defer::widen_room_bytes(keep_b, keep_b, env_bytes) == 0 &&
               fnx::l2defer::widen_room_bytes(0, keep_b, env_bytes) == 0,
           "and at or under the floor it asks for nothing at all, without ever touching the driver");
+
+    // (c) the receipt read back LABEL by LABEL, which is where stage c4aece7d's boot lied. The same 12 doubles in the
+    // same 12 types went into snprintf in an order that no compiler could flag, and every number from "one prompt
+    // chunk" onwards printed under its neighbour's label (grow_state_8010/strata-tp.log:44767). An operator reading
+    // "a prompt chunk wants 0.16 GiB" as 0.23, the margin as 9.11 and the kept room as 0.16 tunes the wrong thing,
+    // so this grades the number that STANDS UNDER EACH LABEL against the value production computed for it above.
+    const std::string printed = fnx::l2defer::line(g_total, g_free, keep, budget, env_new, d_new, false);
+    std::printf("    hc-read replay, the receipt as production prints it: %s\n", printed.c_str());
+    check(printed_as(printed, "two-tier contract: ", keep, 2), "the floor it promises stands under 'stays free'");
+    check(printed_as(printed, "reserves ", d_new.reserved_gib, 2), "the whole reservation, named parts plus margin");
+    check(printed_as(printed, "difference ", fnx::l2defer::gib_of(fold_b), 2), "the fold's room");
+    check(printed_as(printed, "its tables ", fnx::l2defer::gib_of(tables_b), 3), "the run table and the expert maps");
+    check(printed_as(printed, "its decode window ", fnx::l2defer::gib_of(dec_b), 3), "the decode window");
+    check(printed_as(printed, "its probe ", fnx::l2defer::gib_of(misc_b), 3), "the probe scratch");
+    check(printed_as(printed, "one prompt chunk ", chunk_gib, 2),
+          "ONE PROMPT CHUNK is the chunk (0.16), not the margin -- the label c4aece7d put 0.23 under");
+    check(printed_as(printed, "runtime margin ", d_new.margin_gib, 2),
+          "the RUNTIME MARGIN is the margin (0.23), not the envelope -- the label c4aece7d put 9.11 under");
+    check(printed_as(printed, "and its slots take ", env_new, 2), "what the arena and its slots get");
+    check(printed_as(printed, "of the ", budget, 2), "the envelope they are cut from, which is free minus the floor");
+    check(printed_as(printed, "envelope and ", fnx::l2defer::free_after_envelope(g_free, env_new, d_new), 2),
+          "and what is STILL FREE once those asks land -- the label c4aece7d put the chunk's 0.16 under");
+
+    // ... and the longest sentence this line can ever print arrives WHOLE: snprintf writes into a fixed buffer, and a
+    // silently truncated receipt is the same class of defect as a shifted one. Both optional tails on at once.
+    const fnx::l2defer::Demand widest_demand =
+        fnx::l2defer::demand(g_total, fold_b, tables_b, dec_b, misc_b, chunk_b, true);
+    const std::string widest =
+        fnx::l2defer::line(g_total, g_free, keep, budget, fnx::l2defer::kMinEnvelopeGib, widest_demand, true);
+    const std::string tail = " 2.00 GiB of envelope keeps the tier alive and the kept room is what gives";
+    check(widest.size() > tail.size() && widest.compare(widest.size() - tail.size(), tail.size(), tail) == 0,
+          "the receipt never truncates: with FNX_PF_ROWS unnamed AND the card overdrawn it still ends its sentence (" +
+              std::to_string(widest.size()) + " bytes, ending \"" + widest.substr(widest.size() - 24) + "\")");
 
     // the same two properties on every card size the plan has to survive
     for (double t : {8.0, 12.0, 16.0, 24.0}) {

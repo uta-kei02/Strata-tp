@@ -43,7 +43,7 @@ DEPLOY = os.path.join(SCRIPTS, "deploy_prod_8010_grow.sh")
 CTL = os.path.join(SCRIPTS, "prod_8010_ctl.sh")
 
 STAGE_BIN = os.path.join(WORK, "logs", "tmp", "gatec_step1", "stage_strata", "engine", "strata-split-2-sm75")
-STAGE_MD5 = "c4aece7d229db2be221e95c400b3b883"                   # logs/tmp/s8z_gen_m3_resfix2_gateB.txt（Step 8z 汎用化 M3b-2 の host 側だけ。SASS 0 行差分）
+STAGE_MD5 = "4a37856c91c3dc789682304c18693ab1"                   # logs/tmp/s8z_gen_m3c_gateB.txt（Step 8z 汎用化 M3c の host 側だけ。SASS 0 行差分）
 GROW_DEFAULT_KNOBS = {"FNX_ZERO_BOOT_HYDRATE_ROWS": "1024",
                       # The bound stopped being a measured number and became a measured machine: cold_budget_mib()
                       # (src/zero_boot.hpp:198-221) answers unset / empty / "auto" with the host RAM planner's own

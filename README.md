@@ -348,7 +348,7 @@ page-cache reclaim, which is 75% of 32 logical CPUs here (`:877`).
 
 | Gate | What was measured |
 |---|---|
-| Gate S-v2 (desk, `CUDA_VISIBLE_DEVICES=""`) | `engine/src/split/tools/lifecycle_sim_test.cpp`: **13 / 13 phases** - boot plan to real pool sizes on four boxes, a cold-start warm pass not bypassed, the ring byte-exact at `slots=1`, a 6,144-row streaming pass, a 69-row bypass writing 108 and 400 rows, `classic` unchanged, cut volumes and bounds, empty pool to seeded pool to 50 decode windows, the tier's own seeding, four-box calibration, 8 / 12 / 16 / 24 GiB tier cards with the tier's own later asks subtracted (the 5070's measured 481 MiB) **plus the boot that died at `hc read` replayed** (chunk 0.163 GiB reserved, 0.230 GiB of headroom above the floor, no doomed widening), and the re-lay at the real picks scale - plain plus **ASan+UBSan x3** and **TSan x3** all clean, and the **three-layer contract** (`prod_8010_ctl.sh --dry-run` through the real `out/run_strata_tp.sh` into the C++ parsers) **6 / 6** |
+| Gate S-v2 (desk, `CUDA_VISIBLE_DEVICES=""`) | `engine/src/split/tools/lifecycle_sim_test.cpp`: **13 / 13 phases** - boot plan to real pool sizes on four boxes, a cold-start warm pass not bypassed, the ring byte-exact at `slots=1`, a 6,144-row streaming pass, a 69-row bypass writing 108 and 400 rows, `classic` unchanged, cut volumes and bounds, empty pool to seeded pool to 50 decode windows, the tier's own seeding, four-box calibration, 8 / 12 / 16 / 24 GiB tier cards with the tier's own later asks subtracted (the 5070's measured 481 MiB) **plus the boot that died at `hc read` replayed** (chunk 0.163 GiB reserved, 0.230 GiB of headroom above the floor, no doomed widening, and the reservation receipt read back LABEL by LABEL so a number cannot stand under its neighbour's name), and the re-lay at the real picks scale - plain plus **ASan+UBSan x3** and **TSan x3** all clean, and the **three-layer contract** (`prod_8010_ctl.sh --dry-run` through the real `out/run_strata_tp.sh` into the C++ parsers) **6 / 6** |
 | Gate A (desk) | 56 C++ units, **55 pass** (`card_check_test` alone needs a card), build diagnostics **0**; ASan 15 units x3 and TSan 3 units x3 clean |
 | Gate B (linked stage) | incremental `build_sm75` rc=0, resource table **0 diff lines**, 3,542 symbols unchanged and added 0, SASS md5 **0 diff lines**; shipping binary `443db65350dbde071a851c9350f419be` untouched |
 
@@ -390,6 +390,18 @@ thread - which `pf_hc_read()` (`engine/src/split/src/prefill.cu:687-:735`, which
 nothing, and says so once), and **every ask the engine has decided to live with drains `cudaGetLastError()`**
 (`l2_pf.cu:594 / :624 / :634 / :715 / :816 / :919 / :951 / :1268 / :1277 / :1289 / :2655`, `prefill.cu:697`) - a tier that
 cannot stream can no longer take the server down with someone else's error number.
+
+**M3b-2 held on the box it was written for.** The next `zeroboot-grow` boot ran the whole contract: `reserve: settled:
+every byte this tier asked for has landed, 1.77 GiB of 11.5 is free and 1.50 GiB was promised ... -- kept`
+(`grow_state_8010/strata-tp.log:44789`), the 64-token warm pass with it (`:44794` -> `:44809`), `nvidia-smi` answering
+**1,778 MiB** free on the 5070 against the growth loop's 1,536 MiB floor, `arena 6.88 GiB` with **3,476 experts** resident
+(`:44769` / `:45073`), live turns at **68.5 -> 89.4 tok/s** (`grow_8010.log:27272` / `:27853`), `answered zero` **0**, and
+the loop's `the floor is 1536` refusal gone from `grow_loop.log` after line 2768. One defect survived, and it was only ever
+about reading the receipt: `line()` printed its numbers **one label to the left** of where they belong - `one prompt chunk
+0.23 GiB, runtime margin 9.11 GiB ... 9.76 of the 1.50 GiB envelope and 0.16 GiB is still free` (`:44767`, where the chunk
+is 0.16, the margin 0.23, the envelope 9.11 and the kept room 1.50) - because `snprintf` counts placeholders, not labels,
+and twelve doubles of the same type cannot tell it otherwise. `gib_of(d.rows_b)` now sits in its own slot
+(`engine/src/split/src/l2_defer.hpp:247-:263`, the argument list at `:256-:258`), and Gate S phase 12 grades the number that stands under each label.
 
 Two things were measured to death rather than shipped. Cutting only the experts the router picked cannot be done
 from the host: the picks live on the device (`p.topi`, written at `engine/src/split/src/prefill.cu:2641`) while

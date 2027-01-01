@@ -239,6 +239,11 @@ inline double free_after_envelope(double free_gib, double envelope_gib, const De
 
 // One line, printed only when the contract is on. It names the outside floor, each deferred part, the margin, the
 // chunk that rides with them, what the arena and its slots get, and what stays free when all of it has landed.
+// The argument order IS the sentence: the live grow boot of stage c4aece7d printed every number one slot to the left
+// of the label it belongs to (grow_state_8010/strata-tp.log:44767 -- "one prompt chunk 0.23 GiB, runtime margin 9.11
+// GiB ... 9.76 of the 1.50 GiB envelope and 0.16 GiB is still free") because the chunk's placeholder went into the
+// text while its argument stayed last. snprintf counts placeholders, not labels, and no -Wformat said anything at any
+// call site, so Gate S phase 12 reads the printed numbers back against the values production holds.
 inline std::string line(double tier_total_gib, double free_gib, double reserve_gib, double budget_before,
                         double envelope_after_gib, const Demand& d, bool drew) {
     char buf[700];
@@ -249,8 +254,8 @@ inline std::string line(double tier_total_gib, double free_gib, double reserve_g
                   " and its slots take %.2f of the %.2f GiB envelope and %.2f GiB is still free when those asks land;"
                   " a smaller chunk and a narrower slot stay bounded above the floor by the same guard%s%s",
                   reserve_gib, tier_total_gib, d.reserved_gib, gib_of(d.fold_b), gib_of(d.table_b), gib_of(d.dec_b),
-                  gib_of(d.misc_b), d.margin_gib, envelope_after_gib, budget_before,
-                  free_after_envelope(free_gib, envelope_after_gib, d), gib_of(d.rows_b),
+                  gib_of(d.misc_b), gib_of(d.rows_b), d.margin_gib, envelope_after_gib, budget_before,
+                  free_after_envelope(free_gib, envelope_after_gib, d),
                   d.assumed_rows ? " (at FNX_PF_ROWS' default chunk, the knob was not named)" : "",
                   drew ? " -- this card cannot pay both: 2.00 GiB of envelope keeps the tier alive and the kept room"
                          " is what gives"
