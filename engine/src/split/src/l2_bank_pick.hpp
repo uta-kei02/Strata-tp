@@ -23,9 +23,12 @@
 #include <algorithm>
 #include <cstddef>
 #include <limits>
+#include <stdexcept>        // Phase O1: the two new knobs catch what env_int() throws, so the header names what it uses
 #include <utility>
 #include <vector>
 
+#include "env.hpp"            // Phase O1: the two new knobs are read here, so the engine and the desk test read one parser
+#include "zero_boot.hpp"       // ... and their defaults answer FNX_ZERO_BOOT, which is what keeps classic untouched
 #include "l2_bank_class.hpp"
 
 namespace fnx {
@@ -422,6 +425,224 @@ inline RowHome row_home(bool slot, bool tier_takes, bool host_copy, bool parked,
 // may_deref_gpu(): is a kernel allowed to read this answer? Everything but `none` is either device bytes or a copy
 // engine's destination; `in_place` is only reached for a row that still owns a mapped host copy (see above).
 inline bool may_deref_gpu(RowHome h) { return h != RowHome::None; }
+
+// ------------------------------------------------------------------ Phase O1 (1): which lane a demote prices FIRST
+//
+// One more number lives here for the same reason the lane order does: the arena a banked tier really takes.
+// reserve() in l2_banks.cu rounds the setup() budget DOWN to a whole number of banks, and that rounding is the one
+// thing standing between FNX_L2_BANK_MIB=128 and the two-tier VRAM contract (src/l2_defer.hpp) quietly losing its
+// bed. A desk has to grade the arithmetic the card acts on rather than a copy of it, which is what the Phase O1
+// phases of tools/lifecycle_sim_test.cpp are for.
+//
+// setup() halves its ask down to 2 GiB before it gives up on a card (l2_banks.cu's MIN_ARENA, :64). Named here so
+// the rounding below, the reserve() that calls it and the desk test read ONE number.
+inline constexpr size_t kMinArenaBytes = (size_t) 2048ull * (1ull << 20);
+
+// The arena a banked tier takes: the budget rounded DOWN to a whole number of banks.
+//
+// DOWN is the whole point. What an arena may ask for is the two-tier contract's envelope -- free VRAM, minus the
+// reservation the growth loop was promised, minus this tier's own later asks -- so a rounding that GREW the arena
+// would take bytes nobody had priced, and the 1,536 MiB floor the distill loop fail-closes on would be breached by
+// a bank rather than by a consumer. Rounding down can only leave MORE free, and make_banks() tiles exactly what is
+// left of it, end to end.
+//
+// 0 answers when the whole banks left are smaller than the arena's own floor -- fewer banks of this size than an
+// arena has to be -- so banking buys nothing and the caller keeps the single allocation it always had. A card too
+// small for banks is a tier that works, not a tier switched off by its own knob.
+inline size_t bank_logical_bytes(size_t ask_bytes, long long bank_mib) {
+    if (bank_mib <= 0) return ask_bytes;   // FNX_L2_BANK_MIB off: one allocation, exactly the build that never had banks
+    const size_t bank = (size_t) bank_mib * (1ull << 20);
+    if (!bank) return ask_bytes;
+    const size_t whole = ask_bytes / bank * bank;
+    return whole < kMinArenaBytes ? 0 : whole;
+}
+
+// demote() has always priced its rows twice at most: once with the file lane SHUT (a card that lost its host copy
+// gets a pageable park block, so the row answers exactly and the HOST pays the bytes), and only when that lane
+// cannot reach the ask, once with it OPEN (a row the model's own GGUF rebuilds costs the host nothing at all -
+// l2_banks.cu's L4 lane). That order is right for a run that page-locked its host copies at load. It is backwards
+// for a zero boot: FNX_ZERO_BOOT never locked most of those rows in the first place, so pricing it parked-first
+// buys a RAM duplicate of bytes the file was going to answer a moment later - the duplicate the whole zero boot
+// exists to avoid (l3_pool.hpp:1-12, docs/step8_zeroboot_cluster_prefetch_and_coding_design.md).
+//
+// FNX_L2_BANK_CLEAN_FIRST: 1 = price the open-file lane first, so a rebuildable row goes clean (Lane.blk_bytes == 0,
+// nothing malloced, Host RAM delta 0) and only an unrebuildable one is ever parked. The default is fnx::zero_boot():
+// a classic run keeps the park-first order it has always had, byte for byte. Retreat: this knob to 0, or
+// FNX_L2_DEMOTE_ALLOW_FILE=0 to shut both lanes. With FNX_L2_BANK_MIB=0 (the default) there is no banked arena and
+// demote() never runs at all, so a run that never asked for banks sees none of this.
+inline bool clean_lane_first() {
+    const long long def = fnx::zero_boot() ? 1 : 0;
+    long long v = def;
+    try {
+        v = env_int("FNX_L2_BANK_CLEAN_FIRST", def);
+    } catch (const std::exception&) {
+        v = def;   // an unparseable value keeps the default, like every other FNX_* switch here
+    }
+    return v != 0;
+}
+
+// The order demote() walks its pricings in. The return value is how many entries were written: ONE when the file
+// lane is shut for this call (one pricing to try, exactly as every build before this one had), TWO when both lanes
+// are open. Nothing else about a pricing changes, so a clean-first run reaches the same ask with the same banks --
+// it just pays no park block for the rows the file can answer.
+inline int lane_probe_order(bool file_allowed, bool clean_first, int order[2]) {
+    if (!file_allowed) {
+        order[0] = 0;
+        return 1;
+    }
+    order[0] = clean_first ? 1 : 0;
+    order[1] = clean_first ? 0 : 1;
+    return 2;
+}
+
+// ------------------------------------------------------------------ Phase O1 (2): filling the seats that own nobody
+//
+// free_seats() names mapped arena bytes that no entry claims: the tail the fill never reached, and every span a
+// promote in mode="empty" handed back without writing anybody into it. Two of those are different problems.
+//
+//   * a row this lease PARKED (its record is still in the parked list) has a refill that knows its old offsets, its
+//     held block, and its exact bytes: that is banks::refill_parked(), and it stays the priority, because a parked
+//     row's RAM is being paid for right now;
+//   * a row that is merely not resident - the arena tail, or a record that went stale when a trade gave the entry a
+//     seat of its own - has no refill at all. Nothing put it back, so the seat stayed empty while the tier traded
+//     somebody else's expert into it at the cost of a victim. This is the half Phase O1 wires: fill it with the
+//     hottest row that FITS, evicting and parking nothing, until the seats close by themselves.
+//
+// FNX_L2_SEAT_FILL: the retreat knob. The default is fnx::zero_boot() again, so classic never enters this branch;
+// 0 with the zero boot on answers "no seat fill" and every path is the one it was.
+// FNX_L2_BANK_SEAT_FILL_ROWS / _MIB: one call's caps, so the fill costs the next token a bounded piece of one
+// standstill (8 rows / 256 MiB by default, clamped to 64 rows / 2 GiB). The turn-boundary re-lay caps itself with
+// its own FNX_L2_DYN_N / FNX_L2_DYN_FILE_N instead, and passes THOSE numbers in.
+inline bool seat_fill_on() {
+    const long long def = fnx::zero_boot() ? 1 : 0;
+    long long v = def;
+    try {
+        v = env_int("FNX_L2_SEAT_FILL", def);
+    } catch (const std::exception&) {
+        v = def;
+    }
+    return v != 0;
+}
+
+inline int seat_fill_rows_cap() {
+    long long v = 8;
+    try {
+        v = env_int("FNX_L2_BANK_SEAT_FILL_ROWS", 8);
+    } catch (const std::exception&) {
+        v = 8;
+    }
+    if (v < 0) v = 0;
+    if (v > 64) v = 64;
+    return (int) v;
+}
+
+// The byte cap in BYTES, the way refill_parked() takes its argument -- the caller multiplies, so no unit is guessed
+// twice (the M2 Bug A was exactly one header answering GiB under a name every reader read as MiB).
+inline long long seat_fill_bytes_cap() {
+    long long v = 256;
+    try {
+        v = env_int("FNX_L2_BANK_SEAT_FILL_MIB", 256);
+    } catch (const std::exception&) {
+        v = 256;
+    }
+    if (v < 0) v = 0;
+    if (v > 2048) v = 2048;
+    const long long MIB = 1024LL * 1024LL;
+    if (v > (std::numeric_limits<long long>::max() / MIB)) return std::numeric_limits<long long>::max();
+    return v * MIB;
+}
+
+// The door, said once so every caller and the desk test agree: a seat fill may run on a banked arena only, and only
+// while nobody holds a bank lease. Inside a lease the bank table is being rewritten -- a seat could go unmapped
+// between the plan and the copy -- and the lease is exactly the moment demote() and promote() own the tier
+// (l2_naturalize.hpp:602-617 closes the native bake the same way, and l2_offload.cu's boundary() the same way).
+inline bool seat_fill_may_run(bool banks_on, bool lease_held) {
+    return banks_on && !lease_held && seat_fill_on();
+}
+
+// One row the plan wants to land: the entry, the arena offset it fits at, and the whole arena row's width.
+struct SeatFill {
+    size_t i = 0, off = 0, need = 0;
+};
+
+// The seats a fill may use. free_seats() names holes RELATIVE to a claim list, so an arena in which every row is
+// down -- claims empty -- answers "no seats" although every mapped bank is one seat. This wrapper closes that edge
+// and otherwise IS free_seats(), so the desk test and the card keep agreeing seat for seat.
+inline std::vector<FreeSeat> seat_census(const std::vector<Bank>& banks,
+                                         const std::vector<std::pair<size_t, size_t>>& claimed) {
+    std::vector<std::pair<size_t, size_t>> real;
+    for (const std::pair<size_t, size_t>& q : claimed)
+        if (q.second) real.push_back(q);
+    if (!real.empty()) return free_seats(banks, real);
+    std::vector<FreeSeat> out;
+    for (const Bank& b : banks)
+        if (b.resident && b.bytes) out.push_back({b.off, b.bytes});
+    return out;
+}
+
+// plan_seat_fill(): the ranking and the caps, with no CUDA, no Model and no clock in sight.
+//
+//   at[i] >= 0        the entry is already seated: it is not a candidate, and nothing here ever moves it
+//   parked[i]         this lease answers the row from L3 and refill_parked() owns its return -- a parked row is
+//                     NEVER landed into a second seat while its own record still names the first one
+//   width_of_layer[l] the arena row's width, from the SAME row_span() measurement a demote prices with; 0 means
+//                     "unmeasurable", and an unmeasurable row is never seated on a guess
+//   heat              the caller's ranking (picks statistics, l3 heat): higher first. Null answers entry order,
+//                     which is the arena's own coldness order (l2_bank_pick.hpp:1-10) and the answer a run with no
+//                     statistics yet gets at a standstill. NAMED, and a row that ranking puts at 0, is NOT wanted:
+//                     the caller has the statistics and said so, and a seat fill costs a read of the model for every
+//                     row it lands. relay_picks() zeroes the rows a card answers from its own VRAM, exactly the way
+//                     its 1-for-1 trade's may_be_newcomer excludes them
+//   claimed           every span that owns bytes INCLUDING the parked rows' spans, so a newcomer cannot land on
+//                     bytes a refill is about to write back
+//
+// The smallest seat that fits wins, lowest address on a tie: a wide seat stays wide for the row that needs it, and
+// the same inputs always produce the same plan. Rows and bytes both cap one call, and a row that does not fit in
+// what is left is skipped rather than taken "just this once".
+inline size_t plan_seat_fill(const std::vector<Bank>& banks, const std::vector<std::pair<size_t, size_t>>& claimed,
+                             const long long* at, size_t nidx, const std::vector<char>& parked,
+                             const std::vector<size_t>& width_of_layer, long long nexp,
+                             const unsigned long long* heat, int max_rows, long long max_bytes,
+                             std::vector<SeatFill>* out) {
+    if (out) out->clear();
+    if (!at || !out || nidx == 0 || nexp <= 0 || max_rows <= 0 || max_bytes <= 0) return 0;
+    std::vector<FreeSeat> seats = seat_census(banks, claimed);
+    if (seats.empty()) return 0;
+
+    std::vector<size_t> cand;
+    for (size_t i = 0; i < nidx; ++i) {
+        if (at[i] >= 0) continue;
+        if (i < parked.size() && parked[i]) continue;
+        if (heat && !heat[i]) continue;   // named ranking, no heat: not wanted this look, so not worth a read
+        const size_t l = i / (size_t) nexp;
+        if (l >= width_of_layer.size() || !width_of_layer[l]) continue;
+        cand.push_back(i);
+    }
+    if (cand.empty()) return 0;
+    if (heat) {
+        std::stable_sort(cand.begin(), cand.end(), [&](size_t a, size_t b) {
+            if (heat[a] != heat[b]) return heat[a] > heat[b];
+            return a < b;
+        });
+    }
+
+    long long used = 0;   // BYTES, the unit the caller passed in: seat_fill_bytes_cap() multiplied, so nothing converts here
+    for (size_t i : cand) {
+        if ((int) out->size() >= max_rows || used >= max_bytes) break;
+        const size_t need = width_of_layer[i / (size_t) nexp];
+        if (!need || used + (long long) need > max_bytes) continue;   // the cap is a cap, not a "one row anyway"
+        size_t best = seats.size();
+        for (size_t k = 0; k < seats.size(); ++k)
+            if (seat_fits(seats[k], need) && (best == seats.size() || seats[k].bytes < seats[best].bytes)) best = k;
+        if (best == seats.size()) continue;
+        out->push_back({i, seats[best].off, need});
+        seats[best].off += need;
+        seats[best].bytes -= need;
+        used += (long long) need;
+    }
+    return out->size();
+}
+
 
 }   // namespace banks
 }   // namespace l2

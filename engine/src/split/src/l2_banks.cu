@@ -61,7 +61,9 @@ namespace banks {
 namespace {
 
 constexpr size_t MIB = 1u << 20;
-constexpr size_t MIN_ARENA = (size_t) 2048 * MIB;   // setup() halves down to 2 GiB before it gives up
+// setup() halves down to 2 GiB before it gives up. The number is named in l2_bank_pick.hpp (kMinArenaBytes) because
+// the bank rounding in reserve() and the Phase O1 phases of tools/lifecycle_sim_test.cpp read the same floor.
+constexpr size_t MIN_ARENA = banks::kMinArenaBytes;
 constexpr long long RAM_FLOOR_DEF_MIB = 2048;
 constexpr int DRAIN_TRIES = 25;   // the re-lay's patience, mirrored from l2_offload.cu:3146-3157
 constexpr int GUARD_STEPS = 8;    // a pick that lands just short of the ask costs one extra bank, tried a few times
@@ -395,6 +397,29 @@ bool row_span(const Model& m, const l2::Ctx& c, size_t i, size_t& off, size_t& b
     return true;
 }
 
+// row_span()'s body without the at[] gate. row_span() answers "where does this SEATED row sit", and refuses an
+// entry of -1; a seat fill starts from exactly such an entry, and needs the same per-card layout -- pre[t] where the
+// card's slice begins inside the arena row, and the card's gate|up / down widths. Same fields, same sources
+// (cw.ec.pool_of / slot_bytes / dn_off), so the two rulers cannot drift.
+bool row_layout(const Model& m, size_t i, size_t pre[NCARD], size_t gs[NCARD], size_t ds[NCARD], size_t& run) {
+    run = 0;
+    const int l = (int) (i / (size_t) NEXP);
+    if (l < 0 || l >= NL) return false;
+    for (int t = 0; t < NCARD; ++t) {
+        if ((size_t) t >= m.cards.size()) return false;
+        const CardW& cw = m.cards[(size_t) t];
+        const int p = cw.ec.pool_of[l];
+        if (p < 0 || p >= EC_POOLS) return false;
+        const size_t slot = cw.ec.slot_bytes[p];
+        if (!slot) return false;
+        pre[t] = run;
+        gs[t] = cw.ec.dn_off[p];
+        ds[t] = slot - gs[t];
+        run += slot;
+    }
+    return run != 0;
+}
+
 // one layer's row width, so an overlap check can measure a row it was not handed
 std::vector<size_t> widths(const Model& m) {
     std::vector<size_t> w((size_t) NL, 0);
@@ -635,6 +660,12 @@ struct G {
     bool munlocked = false;
     size_t munlock_bytes = 0;
     double last_demote_ms = 0, last_promote_ms = 0;
+    // Phase O1 (2): the seats this lease filled from bytes that were NEVER in its parked list -- the arena tail, or a
+    // span whose parked record went stale when a trade gave the entry a seat of its own. Under `mu`, with the fill;
+    // a status line reads it, and nothing else does. With FNX_L2_BANK_MIB=0 there is no banked arena and these
+    // stay exactly zero, so the ledger a default run prints is the ledger it always printed.
+    long long seat_fill_rows = 0;
+    size_t seat_fill_bytes = 0;
     std::atomic<long long> rows_out{0};   // rows the cards can no longer read in place; see rows_out()
     // The same residency, readable with no mutex at all. A decode boundary holds the table lock and may never take
     // this lease's mutex - the order is lease -> table, never table -> lease - so it asks any_down() / span_live() /
@@ -955,9 +986,33 @@ bool drop_stale(l2::Ctx& c, G& s, const Model* m, Victim& v, const Standstill& q
 
 // one row's slice for one card, refilled from wherever its bytes are: the card's own host copy, the block this
 // lease is holding, or the model's own GGUF read again (the L4 lane - no spill file, ever)
+// Where one card's slice of one arena row comes from when NO host copy of it is in play: the cut bank first (one
+// contiguous pread of a span made for this row), the model's own GGUF second, false when neither knows the row.
+// Step 4b: every check that decides "the bank answers this" lives in src/l4_bank.hpp and every one is fail-closed,
+// so a refusal there is the strided file read this run has always done and never a smaller answer -- and
+// tools/l4_bank_fill_test.cpp compares the two roads row for row.
+//
+// Phase O1 lifted this out of refill_card() rather than copying it: the refill and the seat fill must never disagree
+// about who answers a row, and a second copy of the road is how two of them drift.
+bool file_or_bank_into(const Model& m, const std::vector<FileGeo>& geo, size_t i, int t, const size_t gs[NCARD],
+                       const size_t ds[NCARD], char* slice) {
+    const int l = (int) (i / (size_t) NEXP);
+    const int e = (int) (i % (size_t) NEXP);
+    if (t >= NCARD || (size_t) t >= m.cards.size() || !gs || !ds || !slice) return false;
+    const size_t whole = gs[t] + ds[t];
+    if (!whole) return false;
+    std::vector<char> tmp(whole);
+    std::string bank_why;
+    if (fnx::l4bank::fill_card(l, e, t, tmp.data(), whole, bank_why))
+        return cudaMemcpy(slice, tmp.data(), whole, cudaMemcpyHostToDevice) == cudaSuccess;
+    const FileGeo& fg = geo[(size_t) t * (size_t) NL + (size_t) l];
+    if (!fg.ok) return false;
+    if (!fill_from_file(fg, e, tmp.data())) return false;
+    return cudaMemcpy(slice, tmp.data(), whole, cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
 bool refill_card(const Model& m, const l2::Ctx& c, const Victim& v, int t, const std::vector<FileGeo>& g) {
     if (t >= NCARD || (size_t) t >= m.cards.size()) return false;
-    const int l = (int) ((size_t) v.i / (size_t) NEXP);
     char* slice = c.arena + v.off + v.row_pre[t];
     const size_t whole = v.gs[t] + v.ds[t];
     if (!v.miss[t]) {
@@ -978,26 +1033,10 @@ bool refill_card(const Model& m, const l2::Ctx& c, const Victim& v, int t, const
             if (v.miss[u]) at += v.gs[u] + v.ds[u];
         return cudaMemcpy(slice, v.block + at, whole, cudaMemcpyHostToDevice) == cudaSuccess;
     }
-    // The row this card never had, and never paid to hold: read it out of the file, straight into the arena.
-    const FileGeo& fg = g[(size_t) t * (size_t) NL + (size_t) l];
-    const int e = (int) ((size_t) v.i % (size_t) NEXP);
-    std::vector<char> tmp(whole);
-    // Step 4b: for a row the ledger says a cut bank answers at exactly this width, the bank answers it -- one pread
-    // of one contiguous span, in place of the strided walk over three tensors. Every check that decides so lives in
-    // src/l4_bank.hpp and every one of them is fail-closed, so a refusal there is the file read this run has always
-    // done and never a smaller answer. The bytes are the same either way: tools/l4_bank_fill_test.cpp compares the
-    // two roads row for row.
-    //
-    // The bank is asked first, and it answers whether or not this (card, layer) has a GGUF geometry: the two roads
-    // are alternatives, and a layer whose file geometry is refused -- a down tensor the 32-value slicing cannot
-    // reach, a mapping this run never kept -- is exactly the layer a cut bank was made for. Without the geometry and
-    // without the bank, the answer is the one this function has always given: false.
-    std::string bank_why;
-    if (fnx::l4bank::fill_card(l, e, t, tmp.data(), whole, bank_why))
-        return cudaMemcpy(slice, tmp.data(), whole, cudaMemcpyHostToDevice) == cudaSuccess;
-    if (!fg.ok) return false;
-    if (!fill_from_file(fg, e, tmp.data())) return false;
-    return cudaMemcpy(slice, tmp.data(), whole, cudaMemcpyHostToDevice) == cudaSuccess;
+    // The row this card never had, and never paid to hold: read it out of the file, straight into the arena. The
+    // bank-before-file order and every one of its checks are file_or_bank_into()'s now -- the seat fill walks the
+    // same road, and one road cannot disagree with itself.
+    return file_or_bank_into(m, g, (size_t) v.i, t, v.gs, v.ds, slice);
 }
 
 // Land one parked row onto arena bytes that are up again, without publishing it. The caller owns the publish - the
@@ -1469,6 +1508,11 @@ Status status() {
             ++st.free_slots;
             st.free_mib += (long long) (v.bytes / MIB);
         }
+    // Phase O1 (2): the OTHER seat ledger. `free_mib` / `free_slots` above are the parked rows a refill owns; these
+    // two are the rows a seat fill landed into bytes that owned nobody, counted as they were published. The two are
+    // reported apart on purpose: one is a debt this lease still holds in host RAM, the other is the arena closing.
+    st.seat_fill_rows = s.seat_fill_rows;
+    st.seat_fill_mib = (long long) (s.seat_fill_bytes / MIB);
     st.last_demote_ms = s.last_demote_ms;
     st.last_promote_ms = s.last_promote_ms;
     // FNX_L2_BANK_CLASS only. With the knob off the field stays empty, l2_status_fields() prints nothing for it, and
@@ -1512,8 +1556,11 @@ bool reserve(char** arena, size_t* bytes, int dev, std::string& why) {
         return *arena != nullptr;
     }
     const size_t bank = (size_t) knob * MIB;
-    const size_t logical = ask / bank * bank;
-    if (logical < MIN_ARENA) {
+    // Phase O1: the rounding is bank_logical_bytes()'s, in the header the desk test calls, so what the card takes and
+    // what the test grades are one arithmetic. It rounds DOWN, which is the only direction that cannot take a byte of
+    // the reservation the two-tier contract (src/l2_defer.hpp) promised the growth loop.
+    const size_t logical = bank_logical_bytes(ask, knob);
+    if (logical == 0) {
         why = "an arena of " + std::to_string(ask / MIB) + " MiB is fewer than two banks of " + std::to_string(knob) +
               " MiB: this one stays a single allocation";
         while (*bytes >= MIN_ARENA && cudaMalloc((void**) arena, *bytes) != cudaSuccess) *bytes /= 2;
@@ -1816,7 +1863,16 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
     // first that the host can carry AND that reaches the ask wins, so a demote that needs no favours never asks for
     // one. A pick that falls short is kept as a fallback and the search goes on: settling for the banks when the
     // streamed slots would have reached the ask is how a partial demote got reported as a finished one.
-    for (int file_lane = 0; file_lane <= (allow_file_lane() ? 1 : 0) && !have_best; ++file_lane) {
+    // Phase O1 (1): WHOSE lane gets priced first. The order lives in the header (lane_probe_order), so the desk
+    // test grades the same answer the card acts on. With the file lane shut there is one pricing to try, exactly as
+    // every build before this one; with it open, a zero boot prices the clean lane FIRST, so a row the model's own
+    // GGUF rebuilds is dropped with nothing malloced instead of buying a RAM duplicate of bytes the file answers a
+    // moment later. classic keeps the park-first order byte for byte (clean_lane_first() defaults to FNX_ZERO_BOOT).
+    int lane_order[2] = {0, 0};
+    const int n_lane = lane_probe_order(allow_file_lane(), clean_lane_first(), lane_order);
+    const bool clean_first = n_lane == 2 && lane_order[0] == 1;
+    for (int li = 0; li < n_lane && !have_best; ++li) {
+        const int file_lane = lane_order[li];
         price_rows(file_lane != 0);
         for (int pass = 0; pass < 4 && !have_best; ++pass) {
             const bool use_pf = (pass & 1) != 0, use_credit = (pass & 2) != 0;
@@ -2123,11 +2179,13 @@ Outcome demote(Model& m, long long target_free_mib, long long release_mib, bool 
     if (!unwhy.empty()) o.why = unwhy;
     else if (best_pf && best_file && clean_taken && o.met_target)
         o.why = "the prompt path's streamed slots went with the cold banks, and " + std::to_string(clean_taken) +
-                " rows with no host copy went clean to the original file";
+                " rows with no host copy went clean to the original file" +
+                (clean_first ? " (priced clean-first: FNX_L2_BANK_CLEAN_FIRST)" : "");
     else if (best_pf && o.met_target) o.why = "the prompt path's streamed slots went with the cold banks";
     else if (best_file && clean_taken)
         o.why = std::to_string(clean_taken) +
-                " rows with no host copy were dropped clean: they read back from the model file when they fire or on promote";
+                " rows with no host copy were dropped clean: they read back from the model file when they fire or on promote" +
+                (clean_first ? " (the file lane was priced first: FNX_L2_BANK_CLEAN_FIRST)" : "");
     else if (!relayout_ok) o.why = "a pick map would not follow the demote";
     // The banks that came down belong to whoever asked for room, as long as they said who they were. Recorded on
     // a partial hand-back too: six banks borrowed are six banks somebody has to bring back.
@@ -2516,6 +2574,143 @@ long long refill_parked(Model& m, int max_rows, long long max_bytes) {
     s.out = std::move(left);
     recount_rows_out(m);
     return (long long) home.size();
+}
+
+
+// ------------------------------------------------------------------ Phase O1 (2): landing hot rows in seats that own nobody
+//
+// The half promote(mode="empty") always left unwired. A borrower takes banks, distills, and hands them back as
+// seats: mapped arena memory that owns nobody. Since then only two things have ever filled one:
+//
+//   * banks::refill_parked(), which walks THIS lease's parked list -- right thing, and the priority, because a
+//     parked row's host RAM is being paid for while it waits; and
+//   * a point policy's trade, which charges the tier a victim: it moves somebody else's expert down into page-locked
+//     RAM to make room for a newcomer (l2_offload.cu:2132 keeps the seat ahead of that trade, and stops there).
+//
+// So the arena tail the first fill never reached, and every span whose parked record went stale when a trade gave
+// the entry a seat of its own (drop_stale()), sat empty while the tier kept paying victims for bytes it already had
+// mapped. Phase O1 closes that: the hottest row that FITS walks in, evicting nothing and parking nothing, bounded
+// per call, until the seats close by themselves. The ranking, the caps and the "smallest seat that fits" rule are
+// plan_seat_fill()'s -- a pure function in l2_bank_pick.hpp the desk test calls directly, so the card and the CPU
+// grade the same arithmetic.
+//
+// Two rules the arena itself imposes, both already written down in this file:
+//   * the arena is device-only access (l2_banks.cu:167-190): a host memcpy into it faults, so every byte lands
+//     through cudaMemcpy, exactly as the refill does;
+//   * the lock order is BanksLease -> table mutex, never the reverse (l2_offload.cu:2229). A caller of this is
+//     inside a standstill that may already hold the table's lock, so this takes the lease's own mutex with
+//     try_lock and refuses while a demote or a promote is crossing -- the same shape refill_parked() has always
+//     had. It also asks banks_lease_held() first: inside a lease the bank table is being rewritten under someone
+//     else's feet, which is the moment seat_fill_may_run() says no (l2_naturalize.hpp:602-617 closes the native
+//     bake the same way, so demote -> distill -> promote hands back a tier nobody wrote behind its back).
+//
+// The bytes come from the cheapest answer that holds, asked in the order the engine already ranks them:
+//   1. a page-locked row the L3 pool is holding RIGHT NOW (the caller's SeatSupply) -- zero file reads, and a row
+//      the pool pinned is a row a card already paid to cut;
+//   2. otherwise the model's own file, or the cut bank made for it -- file_or_bank_into(), the same road refill
+//      walks for a clean-dropped row, so no second read of anything the refill is already reading: a row that is in
+//      the parked list is not a candidate here at all.
+long long fill_seats(Model& m, const unsigned long long* heat, int max_rows, long long max_bytes,
+                     const SeatSupply* supply, std::string& why) {
+    G& s = g();
+    if (!s.on || s.banks.empty()) return 0;   // no banked arena: this run never emptied a seat to fill
+    if (max_rows <= 0 || max_bytes <= 0) return 0;
+    if (l2::banks_lease_held()) {
+        why = "a bank lease holds the tier: its hand-back owns these seats right now";
+        return 0;
+    }
+    std::unique_lock<std::mutex> lk(s.mu, std::try_to_lock);
+    if (!lk.owns_lock()) {
+        why = "a demote or a promote is crossing: the seats are theirs until it ends";
+        return 0;
+    }
+    if (!s.on || s.banks.empty()) return 0;
+    l2::Ctx& c = ctx_mutable();
+    if (!c.ok || c.arena == nullptr) return 0;
+    const size_t nidx = (size_t) NL * NEXP;
+    if (c.at.size() != nidx) return 0;
+
+    // Who owns which bytes, from ONE walk: every seated row, and every span the parked list still owes itself. The
+    // parked spans ride along because a refill is coming for them; a newcomer that lands on one would put two
+    // experts behind one weight the moment that refill writes its row back.
+    const std::vector<size_t> width = widths(m);
+    std::vector<std::pair<size_t, size_t>> claimed;
+    claimed.reserve(nidx / 4 + s.out.size() + 1);
+    std::vector<char> parked(nidx, 0);
+    for (size_t i = 0; i < nidx; ++i) {
+        const long long o = c.at[i];
+        if (o < 0) continue;
+        const size_t l = i / (size_t) NEXP;
+        const size_t w = l < width.size() ? width[l] : 0;
+        if (w) claimed.push_back({(size_t) o, w});
+    }
+    for (const Victim& v : s.out) {
+        if ((size_t) v.i < nidx) parked[(size_t) v.i] = 1;
+        if (v.bytes) claimed.push_back({v.off, v.bytes});
+    }
+
+    std::vector<SeatFill> plan;
+    plan_seat_fill(s.banks, claimed, c.at.data(), nidx, parked, width, NEXP, heat, max_rows, max_bytes, &plan);
+    if (plan.empty()) return 0;
+
+    std::vector<FileGeo> geo((size_t) NCARD * (size_t) NL);
+    for (int t = 0; t < NCARD; ++t)
+        for (int l = 0; l < NL; ++l) geo[(size_t) t * (size_t) NL + (size_t) l] = file_geo(m, t, l);
+    note_bank_layers(m);   // FNX_L4_BANK_FILL: which layers a cut bank answers, decided once for the batch
+    OnDevice on_tier(c.dev);
+    if (!on_tier.ok) {
+        why = "the tier's device is not current: the seat copies cannot run";
+        return 0;
+    }
+
+    std::vector<size_t> landed;
+    size_t rows = 0, bytes = 0;
+    for (const SeatFill& f : plan) {
+        size_t pre[NCARD], gs[NCARD], ds[NCARD], run = 0;
+        // row_layout() is row_span()'s body without the at[] gate: an unseated row has no offset to read yet, and
+        // the widths are the same measurement a demote prices with. run != need means the two rulers moved apart,
+        // which is a reason to seat nothing rather than to guess.
+        if (!row_layout(m, f.i, pre, gs, ds, run) || run != f.need) continue;
+        if (!span_live(f.off, f.need) || !span_free(c, width, f.i, f.off, f.need)) continue;
+        const int l = (int) (f.i / (size_t) NEXP);
+        const int e = (int) (f.i % (size_t) NEXP);
+        bool every_card = true;
+        for (int t = 0; t < NCARD && every_card; ++t) {
+            char* slice = c.arena + f.off + pre[t];
+            const size_t whole = gs[t] + ds[t];
+            bool landed_now = false;
+            if (supply && supply->acquire) {
+                size_t have = 0;
+                const char* src = supply->acquire(supply->ctx, l, e, t, &have);
+                if (src && have == whole)
+                    landed_now = cudaMemcpy(slice, src, whole, cudaMemcpyHostToDevice) == cudaSuccess;
+                if (supply->release) supply->release(supply->ctx, l, e, t, src);   // the pin is the pool's, not ours
+            }
+            if (!landed_now) landed_now = file_or_bank_into(m, geo, f.i, t, gs, ds, slice);
+            if (!landed_now) every_card = false;
+        }
+        if (!every_card) continue;   // one card could not answer the row: leave the seat, and ask again next time
+        c.at[f.i] = (long long) f.off;
+        landed.push_back(f.i);
+        ++rows;
+        bytes += f.need;
+    }
+    if (landed.empty()) return 0;
+
+    // An empty seat was never in a pick map -- an entry of -1 maps nowhere -- so publishing a filled seat is one
+    // relayout, the same one refill_parked() and promote() do after a whole batch. A refused relayout takes every
+    // claim back: the rows are simply not seated again, with nothing copied out of place.
+    if (dec::map(0) != nullptr) {
+        if (!dec::relayout()) {
+            for (size_t i : landed) c.at[i] = -1;
+            (void) dec::relayout();
+            why = "a pick map would not follow the seat fill: the seats stay empty and the next boundary asks again";
+            return 0;
+        }
+    }
+    s.seat_fill_rows += (long long) rows;
+    s.seat_fill_bytes += bytes;
+    return (long long) rows;
 }
 
 }  // namespace banks

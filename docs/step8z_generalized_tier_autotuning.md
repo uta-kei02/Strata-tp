@@ -1,9 +1,12 @@
-# Step 8z: 機種固定をやめ、箱とモデルから自分で決めるゼロブート（汎用化 M1 / M2 / M3 確定）
+# Step 8z: 機種固定をやめ、箱とモデルから自分で決めるゼロブート（汎用化 M1 / M2 / M3 確定 ＋ Phase O1）
 
 対象: `feat/step8z-generalized-m1` のコミット `427880934`（M1 `a25e56128` → M2 `271541b70` → M3 `427880934`）に
 **M3b（5070 `reserve` の 2 段契約、`16b5332d3`）**と **M3b-2（その見積り是正と `prefill: hc read` の OOM 根治、`15685d2a1`）**、
-**M3c（2 段契約の領収書 1 行の印字順訂正、本コミット）**を足したもの。
-stage バイナリは M3c の `4a37856c91c3dc789682304c18693ab1`（`logs/tmp/s8z_gen_m3c_gateB.txt`）、
+**M3c（2 段契約の領収書 1 行の印字順訂正）**、その後の **Phase O1（オンライン蒸留 1 段目: `clean` レーン先行と
+非 `park` 空席リフィル、§9）**を足したもの。
+stage バイナリは Phase O1 の `6634cdbfaf9d03e5b5640f87492835a8`（`logs/tmp/s8z_o1_gateB.txt`。M3c は
+`4a37856c91c3dc789682304c18693ab1` で、本番 8010 はその stage で稼働中のまま O1 を確定した ＝ 反映は手元の
+`prod_8010_ctl.sh switch zeroboot-grow`）、
 出荷バイナリ `443db65350dbde071a851c9350f419be`（**本ステップでも上書きしていない**）。
 **M3b の stage `4146e11eb27a2bd5daaec678a902d385` では `zeroboot-grow` が起動に失敗した**（`reserve: settled` 直後の
 64-token ウォームで `sfnx: failed: prefill: hc read: out of memory`、`grow_state_8010/strata-tp.log:44745`)。
@@ -248,16 +251,19 @@ snprintf の固定バッファで文が切れ無いこと」を assert した。
 | `FNX_L2_DEFER_CONTRACT` | 1（零ブート時） | tier 自らの後続確保（fold / 卓 / decode 窓 / probe / **1 prompt chunk**）を arena envelope から先に控除（§2.4.1・M3b-2 で chunk も予約内） | `0`（envelope = budget に即復帰） |
 | `FNX_L2_DEFER_MARGIN_GIB` | `auto` | cublasLt / graph pool 等のランタイム余白（2% of card、0.20..0.75） | 数値（`0` で「名前の付いた分だけ」） |
 | `FNX_L2_DYN_SHAPE` / `_REF_TOKENS` | 1 / 2048 | 動的入替 pairs を turn 証拠で絞る（`classic` 既定 0） | `0` |
+| `FNX_L2_BANK_CLEAN_FIRST` | 1（零ブート時） | bank `demote` の値付け順。開ファイル（clean）レーンを先に値付け、再構成可能な未改変行を `blk_bytes == 0` で落とす（§9.1） | `0`（park 先行＝従来）/ `FNX_L2_DEMOTE_ALLOW_FILE=0` で両レーン閉鎖 |
+| `FNX_L2_SEAT_FILL` | 1（零ブート時） | `promote(mode="empty")` や arena tail が残す「誰のもでもない席」の自動充填（§9.3） | `0` |
+| `FNX_L2_BANK_SEAT_FILL_ROWS` / `_MIB` | 8 / 256 | 1 回の充填の上限（rows / MiB。64 / 2048 まで） | `0` |
 | `STRATA_TP_CPU_PCT` / `STRATA_TP_MEM_SWAP_MAX` | `auto` / `auto` | CPU 割合（32 論理 2 枚で 75%）/ swap 上限（56 GiB 枠で 28 GiB） | 数値 |
 
 ## 4. 検証基盤（GPU 起動なしで確定まで行く）
 
 | ゲート | 中味 | 実行 |
 |---|---|---|
-| **Gate S-v2** | `engine/src/split/tools/lifecycle_sim_test.cpp` の **13 phase**（起動計画→実プール容量 / 未充填ウォーム / `FillArena` リング / 長文 / 短文 108・400 行切断 / `classic` 退行 / G1 切断量 / G2 空プール→種蒔き→Decode 50 窓 / G2 高競合 TSan / **G2-long（tier 側の 6,144 rows 種蒔き）** / G3 4 環境校正 / G4 8・12・16・24 GiB reserve ＋ **M3b の 2 段契約**（5070 実測 481 MiB を予約で覆う）＋ **M3b-2 の `hc read` 起動再現**（chunk 0.163 GiB 予約内・床の上 0.230 GiB・doomed ask 0）/ G4 実 picks スケール）を plain + **ASan&UBSan x3** + **TSan x3** | `bash logs/tmp/s8z_gen_m3c_gates.sh`（M3c の runner。M3b-2 は `logs/tmp/s8z_gen_m3_resfix2_gates.sh`、M3 確定は `logs/tmp/s8z_gen_m3_final_gates.sh`） |
+| **Gate S-v2** | `engine/src/split/tools/lifecycle_sim_test.cpp` の **15 phase**（起動計画→実プール容量 / 未充填ウォーム / `FillArena` リング / 長文 / 短文 108・400 行切断 / `classic` 退行 / G1 切断量 / G2 空プール→種蒔き→Decode 50 窓 / G2 高競合 TSan / **G2-long（tier 側の 6,144 rows 種蒔き）** / G3 4 環境校正 / G4 8・12・16・24 GiB reserve ＋ **M3b の 2 段契約**（5070 実測 481 MiB を予約で覆う）＋ **M3b-2 の `hc read` 起動再現**（chunk 0.163 GiB 予約内・床の上 0.230 GiB・doomed ask 0）/ G4 実 picks スケール + **Phase O1 の 2 phase**（§9.1 のレーン順序と契約内バンク、§9.3 の `clean drop` → `promote(mode="empty")` → 無主席の収束と lease 拒否）を plain + **ASan&UBSan x3** + **TSan x3** | `bash logs/tmp/s8z_gen_m3c_gates.sh`（M3c の runner。M3b-2 は `logs/tmp/s8z_gen_m3_resfix2_gates.sh`、M3 確定は `logs/tmp/s8z_gen_m3_final_gates.sh`、**Phase O1 は `logs/tmp/s8z_o1_gates.sh`**） |
 | **3 層直結契約** | `prod_8010_ctl.sh --dry-run` の PLAN → **実体 `out/run_strata_tp.sh`** の `auto` 解決 → `lifecycle_sim_test --check-env`（C++ 実パーサ）を 1 気通貫で 6 ケース | `CUDA_VISIBLE_DEVICES="" python -m unittest tools.test_three_layer_contract` |
-| **Gate A** | C++ 単体 56 件（唯一の赤は既知の GPU 必須 `card_check_test`）・ASan 15 unit x3・TSan 3 unit x3・ビルド診断 0 | 上記 runner の Gate A 部 |
-| **Gate B（本則）** | stage 増分ビルド（`nice -n 19 ninja -j 2 -C build_sm75 strata-split-2`）後、**リンク後**バイナリの resource 表 7,533 行 = baseline `logs/tmp/s3i_res.txt` と**差分 0 行**・シンボル 3,542 不変・SASS md5 差分 0 行 | `bash logs/tmp/s8z_gen_m3c_build.sh` → `bash logs/tmp/s8z_gen_m3c_gateB.sh`（M3c の runner。ビルド中の 8010 を止めないよう nice / j 2 固定） |
+| **Gate A** | C++ 単体 56 件（唯一の赤は既知の GPU 必須 `card_check_test`）・ASan 17 unit x3・TSan 4 unit x3・ビルド診断 0 | 上記 runner の Gate A 部 |
+| **Gate B（本則）** | stage 増分ビルド（`nice -n 19 ninja -j 2 -C build_sm75 strata-split-2`）後、**リンク後**バイナリの resource 表 7,533 行 = baseline `logs/tmp/s3i_res.txt` と**差分 0 行**・シンボル 3,542 不変・SASS md5 差分 0 行 | `bash logs/tmp/s8z_gen_m3c_build.sh` → `bash logs/tmp/s8z_gen_m3c_gateB.sh`（M3c の runner。ビルド中の 8010 を止めないよう nice / j 2 固定）。Phase O1 は `bash logs/tmp/s8z_o1_build.sh` → `bash logs/tmp/s8z_o1_gateB.sh` |
 
 最新の通過記録（M3c・本コミット）: `logs/tmp/s8z_gen_m3c_gateS.txt`（`GATE_S=PASS`・13 / 13 phase・ASan&UBSan x3 = 0 行・
 TSan x3 = 0 行・3 層契約 6 / 6。phase 12 の `hc-read replay` 6 行は実機値と一致したうえで、**2 段契約の領収書をラベルごとに
@@ -270,7 +276,7 @@ ASan 15 unit x3 clean・TSan 3 unit x3 clean。docs 書き換え後に素体（s
 重複を除いた単体数は 56 件のまま。この重複は M3c より前からのもので、本ターンでは直していない）、
 `logs/tmp/s8z_gen_m3c_build.log`（`BUILD_RC=0`・4 本だけを増分ビルド・warning / error 0 行）と
 `logs/tmp/s8z_gen_m3c_gateB.txt`（`GATE_B=PASS`・resource 表 7,533 行 0 差分・シンボル 3,542 不変・追加 0・
-SASS md5 `c900ea9d9ceede5adeee41a814250396`（14,410,335 行）差分 0 行・stage `4a37856c91c3dc789682304c18693ab1`・
+SASS md5 `c900ea9d9ceede5adeee41a814250396`（14,410,335 行）差分 0 行・stage `6634cdbfaf9d03e5b5640f87492835a8`・
 出荷 `443db65350dbde071a851c9350f419be` 不変）、`logs/tmp/s8z_gen_m3c_py.txt`（Python 12 群 357 / 357 pass）、
 および markdown を最後に書き直した**あと**の整合再確認 `logs/tmp/s8z_gen_m3c_docs_recheck.txt`（docs が読まれる 4 群
 `test_check_links` / `test_settings_register` / `test_capability_table` / `test_bench_results_index` ＋ 3 層契約 ＋
@@ -393,3 +399,89 @@ SASS md5 `c900ea9d9ceede5adeee41a814250396`（14,410,335 行）差分 0 行・st
 | M3b `16b5332d3` | 2027-01-01 | 5070 の `reserve` 2 段契約（`l2_defer.hpp` / `TierRoom` / `FNX_L2_DEFER_MARGIN_GIB`）、Gate S phase 12 拡張（481 MiB の実測内訳で `free >= 1,536 MiB` を数値実証）、`prod_8010_ctl.sh:30` の既定コメント是正、3 層契約 Case 1/3 へ 2 ノブ追加 |
 | M3b-2（本節） | 2027-01-01 | 実機 grow 起動失敗（`prefill: hc read: out of memory`）の根治: `chunk_bytes()` を新設して **1 prompt chunk を予約内**へ（`l2_defer.hpp:162` / `demand()` **:205**）、`widen_room_bytes()`（**:185**）で slot 拡張を「新旧合計」で測定、tolerated ask 全面の last-error 流し（`l2_pf.cu` 11 箇所・`pf_hc_read()` 冒頭）、Gate S phase 12 へ `g4_the_boot_that_died_at_hc_read()` を常設。stage `c4aece7d229db2be221e95c400b3b883` |
 | M3c（本節） | 2027-01-01 | `l2_defer.hpp::line()` の引数 1 枠シフト訂正（`gib_of(d.rows_b)` を `one prompt chunk` の真下・8 枠目へ）。Gate S phase 12 へ **ラベルの真下の数値を実値と突合する**回帰（`printed_as()`）と固定バッファ非切断の assert を常設。§2.4.1 / §6 / §7-3 を `c4aece7d` の実機確認（`settled 1.77 GiB`・5070 free 1,778 MiB・arena 6.88 GiB / 3,476 experts・68.5〜89.4 tok/s・`answered zero` 0 件）で完了状態へ更新。stage `4a37856c91c3dc789682304c18693ab1` |
+| Phase O1（本節 §9） | 2027-01-01 | `zeroboot` × `FNX_L2_BANK_MIB=128` の `clean drop` を確立: `clean_lane_first()` / `lane_probe_order()` を `l2_bank_pick.hpp:473` / `:488` へ（`l2_banks.cu:1871-1872` が従う）、`reserve()` の丸めを `bank_logical_bytes()`（`:452`、**切り捨て**＝2 段契約の床を割らない）へ。`promote(mode="empty")` / arena tail / stale 記録が残す「誰のもでもない席」を `l2_banks.cu:2613 fill_seats()` が埋める（供給は `l3_pool::peek()` → `file_or_bank_into()` の順で二重読込 0、席は `plan_seat_fill()`）。接続 4 点 = `l2_offload.cu:4126`（turn 境界・swap より前）/ `:2228`（2Q）/ `:4888`（re-lay 末尾）/ `:5108`（idle refill）、trade ゲート `:2251`。ノブ 4 つ（`FNX_L2_BANK_CLEAN_FIRST` / `FNX_L2_SEAT_FILL` / `FNX_L2_BANK_SEAT_FILL_ROWS` / `_MIB`、既定は `fnx::zero_boot()`）を `CLASSIC_STRIP` へ。Gate S を 15 phase 化（§9.4）、`l2_bank_pick_test` へ exact offsets 回帰、3 層契約 Case 1/2/3 へ 2 キー。stage `6634cdbfaf9d03e5b5640f87492835a8`（Gate B 本則 0 行差分・シンボル 3,542 不変） |
+
+## 9. Phase O1（オンライン蒸留 1 段目: `zeroboot` × `128 MiB bank` の `clean drop` と非 `park` 空席リフィル）
+
+Stage 2（発火 → 128 MiB L2 バンク押出し → ネイティブ量子化ベイク → `promote(mode="empty")` → L1〜L3 自動スワップ）の
+土台だけを作るフェーズ。L3 CoW オーバーレイ・`xmoe_rw` 接続・DeepSeek 読込（Phase O2 / O3）は本節の対象外。
+
+### 9.1 clean レーンを先に値付ける（`FNX_L2_BANK_CLEAN_FIRST`）
+
+- **事実**: `demote()` はこれまで **park レーンを先に**値付けていた（改造前の `l2_banks.cu:1862` の
+  `for (int file_lane = 0; file_lane <= (allow_file_lane() ? 1 : 0); ...)`）。`FNX_ZERO_BOOT` は負荷時に大半の行を
+  page-lock しないので、park 先行は「ほどなくファイルが答えるバイトの RAM 複製」を毎回買う意味になった
+  （1 レーンの値付けは `l2_bank_pick.hpp:204-232 row_answer()` が決める）。
+- **実装**: 順序そのものは純関数へ移した — `l2_bank_pick.hpp:473 clean_lane_first()`（既定 = `fnx::zero_boot()`、
+  不正値は既定へ倒す）と `:488 lane_probe_order()`（ファイルレーン閉鎖時は 1 値付けのみ＝従来と同一）。
+  `l2_banks.cu:1871-1872` がその順に反復するだけ。ゼロブートでは原本 GGUF / `expert_fill::fill_row` で再構成できる
+  未改変行が `Lane.blk_bytes == 0`（malloc 0 回・Host RAM 増分 0）で落ち、`why` 文言に clean-first である旨が出る
+  （`l2_banks.cu:2178` / `:2183`）。`park` フォールバック・`FNX_L2_DEMOTE_ALLOW_FILE`・RAM 床
+  （`l2_banks.cu:1084` 周辺の `ram_floor_mib()`）は不変。
+- **撤退**: `FNX_L2_BANK_CLEAN_FIRST=0`（park 先行＝従来順）。`FNX_L2_BANK_MIB=0`（出荷・本番既定）なら bank arena
+  が無く `demote()` 自体が走らない。
+
+### 9.2 128 MiB の丸めは 2 段契約の内側（床を割らない）
+
+- `l2_banks.cu:1562` の丸めが `l2_bank_pick.hpp:452 bank_logical_bytes()` へ移動した。**切り捨て**なので、
+  `l2_defer.hpp::envelope_after()`（§2.4.1）が外部床と後続確保の後へ残した額より 1 バイトも大きくはならない。
+  全体 bank が arena 床（`:439 kMinArenaBytes` = 2 GiB）に満たない場合は 0 を返し、単一確保の従来動作へ戻る。
+- Gate S phase 14 は 8 / 12 / 16 / 24 GiB と本機 5070 の実数（free 11.26 GiB・slots 1,116 MiB ×2・envelope 9.10 GiB）で
+  「bank 后の空き ≥ plain の空き」かつ **稼働後 1,536 MiB 以上**を数値で実証する
+  （実測 print: arena ask 7,090 MiB → banked 7,040 MiB / 55 banks、kept 1.50 GiB plain / **1.55 GiB banked**）。
+
+### 9.3 `promote(mode="empty")` が残す「誰のもでもない席」を埋める
+
+- **ギャップ**: `l2_banks.cu` の `refill_parked()`（改造前 :2460）は **park 行だけ**を戻す。clean drop →
+  `promote(mode="empty")` で返った空席、`drop_stale()` で記録が死んだスパン、そして初回充填の cursor が_walk った
+  後 tail には**主体が無かった**。点方針の trade は victim を要求するので、より冷たい行を追い出さない限り空席は
+  開いたまま。`seats_free()`（`l2_banks.cu:682` / `publish_park()`）は park 由来だけを数えるため、fill の gate に
+  使ってはいけない（tail は 0 と答える）。
+- **実装**: `l2_banks.cu:2613 fill_seats()`。
+  - 席の選定は純関数 — `l2_bank_pick.hpp:571 seat_census()`（`free_seats()` の edge 閉じ）と
+    `:602 plan_seat_fill()`（heat 降順・最小有席優先・seated span と park 中スパンを除外・`heat == 0` は
+    「not wanted」、rows と bytes 両方 cap）。
+  - 供給は呼び出し側の `SeatSupply`（`l2_banks.hpp:184` 以降）。L3 プールは **`peek()` のみ**（page-locked 増分 0・
+    `release(i, true)` で返す）で、無い行は `file_or_bank_into()`（`l2_banks.cu:995` 付近。refill と**同一の道**を
+    共通化したものなので二重ファイル読込・二重切断は起きない。park 中の行は候補にすら入らない）。
+  - arena は device-only access（`l2_banks.cu:173-192`）なので書込は全て `cudaMemcpy`（host memcpy は不正答）。
+  - 鍵順は **BanksLease → table mutex** を厳守: 入口で `banks_lease_held()` を読み、自分の mutex は `try_lock`
+    （demote / promote が横断中は待つのでなく.skip）。publish は `dec::relayout()` 1 回（空席はどの map にも
+    載っていなかった＝table → map の順で安全）、relayout 失敗は着席した全 claim を巻き戻す。
+  - 台帳は `Status.seat_fill_rows / seat_fill_mib`（`l2_banks.hpp:98` / `l2_banks.cu:1507`）で park 側の
+    `free_mib / free_slots / rows_out` とは別建て（片は RAM 負債、片は arena の収束）。`FNX_L2_BANK_MIB=0` では
+    両方 0 のまま＝既定稼働の status 行は 1 バイトも変わらない。
+- **接続 4 点**（`l2_offload.cu`、共通の入口は `:339 fill_empty_seats()`）:
+  1. **turn 境界（主力）**: re-lay の 1-for-1 swap より前（**:4121-4126**）。heat はこの look の picks から
+     「第 1 階層が既に持つの行」を 0 へ引き算したもの（`first_tier_holds`）。上限は
+     `min(FNX_L2_BANK_SEAT_FILL_ROWS, FNX_L2_DYN_N)`。空席が埋まれば同じ境界で通常の swap へ自然に移行する。
+  2. **`2Q` 静止点**: parked refill の直後（**:2228**）。trade ゲート（**:2251 seats_wait**）は
+     「cap を全部埋めた＝まだ席が残っている」ラウンドだけ swap を次ラウンドへ回し、cap 未満で止まれば即 trade 復帰。
+     延長量は cap で縛られるので stall ではない。
+  3. **re-lay 末尾**（**:4888**）: 早期停止した re-lay でも静止点には到達しているので、そこにある席を埋める。
+  4. **idle refill**（**:5108**）: cursor は前進のみなので、後に残った穴（empty promote の返却・stale 記録）は
+     このループのものではない。同じ安全予算で別に埋め、cursor と `c.moved`（＝カード自身の demote 書込先）は触らない。
+- **撤退**: `FNX_L2_SEAT_FILL=0`（既定 = `fnx::zero_boot()`）、`FNX_L2_BANK_SEAT_FILL_ROWS`（既定 8・0..64）、
+  `FNX_L2_BANK_SEAT_FILL_MIB`（既定 256・0..2048）。4 つとも `scripts/prod_8010_ctl.sh` の `GROW_KNOBS` へ載せた
+  （= `CLASSIC_STRIP` で `env -u`。`FNX_L2_BANK_MIB` 自体は classic も読むので据え置き）。
+
+### 9.4 検証と Phase O2 への申し送り
+
+- **Gate S phase 14 / 15**（`lifecycle_sim_test.cpp:1837` / `:1969`）: レーン順序 4 種・既定と knob・
+  `bank_logical_bytes` × 64/128/256 MiB と 2 GiB 床・4 GPU と 5070 実数の契約内バンク・
+  `clean drop`（123 行・Host RAM 増分 0）→ `promote(mode="empty")` → park 123 席と無主席 369 席が
+  **victim 0・重複 0・cap 内**で収束（`seats_free -> 0`・常駐 1,968 へ単調増加）・`lease > 0` では全拒否と
+  `promote` 直後の即再開。plain / ASan&UBSan ×3 / TSan ×3 / 3 層契約 6 件で全 PASS。
+- **`l2_bank_pick_test.cpp`**（本番ヘッダを直接呼ぶ）: 上記の純関数すべてに exact offsets 込みの回帰を追加。
+- **3 層直結契約**（Case 1 / 2 / 3）: grow では C++ 側で `bank_clean_first=1 bank_seat_fill=1`、
+  `switch classic` の strip 後では両方 `0`。4 ノブ名は strip list に追加済み。
+- **申し送り（Phase O2）**:
+  1. `fill_seats()` は turn 境界では **quiesce の前**に走る。埋める席はどの pick map からも参照されていない
+     （`at[i] == -1`）ので書込は安全で、可視化は `relayout()` の「table → map」順に依存。L3 CoW オーバーレイ（O2）が
+     同じ席を使うなら、この「未参照スパンへ書いてから publish」の順序を壊さないこと。
+  2. 供給は現状 `l3_pool::peek()` とファイル / 断行 bank の 2 本だけ。CoW レイヤの `(layer, expert)` を混ぜるには
+     `SeatSupply::acquire` に 1 段足す（`expert_fill.hpp:209` / `cpu_host_gu/dn` 透過は O2 の仕事）。
+  3. lease 中の停止は `seat_fill_may_run()`（`l2_bank_pick.hpp:559`）と `fill_seats()` 内の
+     `banks_lease_held()` の二重。`nat::may_write()`（`l2_naturalize.hpp:608`）の 4 条件のうち
+     stream sync / graph inflight は未参照席では不要と判断して要求していない。**「既に常駐中の席の上書き」へ
+     広げるなら** `Quiet` の 4 条件を要求すること。

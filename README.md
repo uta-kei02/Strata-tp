@@ -411,6 +411,28 @@ showed a `slot fills` gain worth 48.8 GiB of NVMe. Both stay unimplemented. The 
 `zeroboot-grow` audit and what is still unproven:
 [`docs/step8z_generalized_tier_autotuning.md`](docs/step8z_generalized_tier_autotuning.md).
 
+Phase O1 (online distill, part 1) wired the two roads a `FNX_L2_BANK_MIB=128` tier needs before anybody can
+borrow 128 MiB mid-run and give it back. A zero boot had been paying a *parked* copy of bytes the model's own
+GGUF answers a moment later, because `demote()` priced the park lane first; the order is now a pure function
+(`engine/src/split/src/l2_bank_pick.hpp:473`, `:488`) that defaults to the boot, so a rebuildable row goes
+**clean** - `Lane.blk_bytes == 0`, nothing malloced, Host RAM delta 0 - and only an unrebuildable one is ever
+parked. Bank rounding moved into `bank_logical_bytes()` (`:452`) and rounds **down**, so a bank can never take
+the first byte of the room the two-tier contract promised the growth loop. What a hand-back leaves behind is
+worse than empty seats: `refill_parked()` only returns rows *this* lease parked, so the arena tail and every
+span whose record went stale owned nobody, and a point policy would evict a colder expert to move a hotter one
+into a seat that was already free. `banks::fill_seats()` (`engine/src/split/src/l2_banks.cu:2613`) fills exactly
+those - hottest first, smallest seat that fits, supplied by an `l3_pool::peek()` (zero extra page-locked bytes)
+or the same file road the refill walks, `cudaMemcpy` only because the arena is device-only access - from the four
+standstills (`engine/src/split/src/l2_offload.cu:4126` before the 1-for-1 trade, `:2228`, `:4888`, `:5108`),
+evicting and parking nothing, and it closes by itself: each round lands a bounded handful until no seat a row
+fits into is left. Four knobs, all defaulting to the boot and all stripped for classic:
+`FNX_L2_BANK_CLEAN_FIRST`, `FNX_L2_SEAT_FILL`, `FNX_L2_BANK_SEAT_FILL_ROWS` (8) and `..._MIB` (256). With
+`FNX_L2_BANK_MIB=0` - what production runs today - there is no banked arena, so none of this code runs, and
+**the road has therefore not been exercised on the card yet**: Gate S's two new phases (14: lane order, and 128
+MiB banks inside the two-tier contract on four card sizes plus this box's 5070; 15: clean drop ->
+`promote(mode="empty")` -> 123 parked plus 369 unowned seats closing with zero overlap and zero eviction, refused
+while a lease is held) are the proof until a banked boot is switched on.
+
 ## Opt-in tier controls - implemented, measured, still off by default
 
 Three layers are kept apart on purpose. **(1)** With nothing set, the engine does what it has always done;

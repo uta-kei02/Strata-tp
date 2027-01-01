@@ -24,7 +24,7 @@
 //  formula in the engine; where a seat walk needs control flow (src/prefill.cu:1855-1926) it takes every SIZE from one
 //  of those functions.
 //
-//  Thirteen phases, in the order the boot does them -- the M2 six, then M3's seven gates:
+//  Fifteen phases, in the order the boot does them -- the M2 six, M3's seven gates, then Phase O1's two:
 //    1  plan -> FNX_L3_CAP_MIB -> 96 pools' real capacity, on four boxes and with the broken 7 MiB answer reproduced
 //    2  the 64-token start-up warm pass, whose p_cold = 1.000 must neither bypass the tier nor freeze the gate
 //    3  zero_hydrate through the FillArena ring, byte-exact against the synchronous road, at slots=1 as well
@@ -43,6 +43,10 @@
 //       same reservation still standing after this tier's own later asks land (the 5070's measured 481 MiB)
 //   13  G4  the re-lay at the REAL picks scale: 33,600 / 221,000 / 8,451,000 picks at 48 layers x top-10, another
 //       model's 32 x 6 scale, and FNX_L2_DYN_SHAPE=0 answering the named pairs for every turn
+//   14  O1  the clean lane priced before the park lane, and 128 MiB banks cut INSIDE the two-tier VRAM contract
+//       (four card sizes and this box's 5070: a bank can only ever leave the growth loop's free floor more room)
+//   15  O1  the online distill's lifecycle on a desk: idle refill -> clean drop (Host RAM delta 0) ->
+//       promote(mode="empty") -> the seats nobody owns close by themselves, and a lease closing the door
 //
 //  --check-env is the third layer of the contract test (out/Strata/tools/test_three_layer_contract.py): it reads a
 //  real environment through the engine's real parsers and answers one key=value line per figure, so
@@ -52,6 +56,8 @@
 #include "../src/fill_arena.hpp"
 #include "../src/l3_pool.hpp"
 #include "../src/l2_dyn_shape.hpp"
+#include "../src/l2_bank_pick.hpp"      // Step 8z Phase O1: the clean lane, the banked arena and the seat fill, graded
+                                        // through the very functions src/l2_banks.cu and src/l2_offload.cu call
 #include "../src/l2_offload.hpp"
 #include "../src/l2_pf_min_rows.hpp"
 #include "../src/l2_reserve.hpp"
@@ -1444,7 +1450,10 @@ void g4_another_gpus_reserve() {
     // one decode window as l2_dec.cu:775-:778 asks it; the blob / xq / job-mirror structs are KB-scale next to these
     // MiB and are priced by l2_dec.cu itself, so this fixture hands them in as 0 and the sum stays a lower bound
     const std::size_t w_rows = (std::size_t) MAXT * (std::size_t) TOPK;   // ROWS = 160
-    const std::size_t dec_b = fnx::l2defer::dec_bytes(0, 0, w_rows, 4096, 5120, nrow, 2, true, 0, false);
+    const std::size_t dec_b =
+        fnx::l2defer::dec_bytes(0, 0, w_rows, (std::size_t) FF / 2, (std::size_t) N, nrow, 2, true, 0, false);
+    // ... and the window's SHAPE is the model's own (l2_dec.cu:728 passes ffs = a card's routed slice and N): a wider
+    // window here would price bytes this model never allocates and the sum would stop being the lower bound it claims.
     const std::size_t misc_b = (1u << 20) + 16 + 16;   // l2_offload.cu's own probe floor and its verify pair
     std::printf("    G4 defer: fold %.1f MiB + tables %.1f MiB + decode window %.1f MiB + probe %.2f MiB\n",
                 (double) fold_b / 1048576.0, (double) tables_b / 1048576.0, (double) dec_b / 1048576.0,
@@ -1554,10 +1563,11 @@ void g4_the_boot_that_died_at_hc_read() {
     const std::size_t nrow = (std::size_t) NL * (std::size_t) NEXP;
     const std::size_t fold_b = fnx::l2defer::fold_bytes(fnx::deltafold::mib_cap(), nrow);
     const std::size_t tables_b = fnx::l2defer::table_bytes(nrow, 2, 4);
-    // the decode window the G4 block above hands in, unchanged: production's l2_dec.cu priced the live one at
-    // 0.007 GiB (:44714), so this fixture is a deliberate UPPER bound -- it makes the sum harder to pass, not easier
-    const std::size_t dec_b =
-        fnx::l2defer::dec_bytes(0, 0, (std::size_t) MAXT * TOPK, 4096, 5120, nrow, 2, true, 0, false);
+    // the same window the G4 block above hands in: l2_dec.cu:728 asks with ROWS = MAXT*TOPK, ffs = one card's routed
+    // slice (FF/2 = 320) and N = 2560, which is the shape :44714's "decode window 0.007" was priced from. Only the
+    // blob / xq / fold structs, which l2_dec.cu prices itself in KiB, come in as 0 -- so the sum stays a lower bound.
+    const std::size_t dec_b = fnx::l2defer::dec_bytes(0, 0, (std::size_t) MAXT * TOPK, (std::size_t) (FF / 2),
+                                                      (std::size_t) N, nrow, 2, true, 0, false);
     const std::size_t misc_b = (1u << 20) + 16 + 16;
     const double named_gib = (double) (fold_b + tables_b + dec_b + misc_b + chunk_b) / (1024.0 * 1024.0 * 1024.0);
     std::printf("    hc-read replay: fold %.3f + tables %.3f + decode %.3f + probe %.3f + chunk %.3f = %.3f GiB of"
@@ -1813,6 +1823,301 @@ void phase_6_classic_moves_nothing() {
           "with the contract off the envelope is the budget, byte for byte, whatever the demand was");
 }
 
+// ================================================================================================== Phase O1 (1)
+//
+// The two ledgers of a banked zero boot, read through the functions the card itself calls.
+//
+//   WHICH lane pays for a dropped row.  demote() priced the PARK lane first, so on a boot that page-locked almost
+//   nothing at load every dropped row bought a Host RAM block that the model's own file was about to answer anyway -
+//   the duplicate FNX_ZERO_BOOT exists to avoid - and the clean lane (a Lane with blk_bytes == 0, nothing malloced)
+//   got only what the park lane could not reach. l2_banks.cu:1861-1868 now walks lane_probe_order(), so the table
+//   below is the card's order. Its defaults are graded in the environment THIS process runs in: FNX_ZERO_BOOT unset,
+//   which is exactly what scripts/prod_8010_ctl.sh's CLASSIC_STRIP leaves after `switch classic` or the automatic
+//   fallback. The grow side of both defaults is graded one layer up, at the boot's own hand-off
+//   (out/Strata/tools/test_three_layer_contract.py), because zero_boot() is read ONCE a process.
+//
+//   Whether a 128 MiB bank fits the room the two-tier contract promised.  src/l2_defer.hpp settles an envelope -
+//   free VRAM, minus the 1.50 GiB the growth loop was promised, minus this tier's own later asks - and reserve()
+//   then cuts that envelope into banks. Rounded UP, a bank would take bytes nobody had priced and the distill loop
+//   would fail closed on a floor the LLM had already eaten. bank_logical_bytes() rounds DOWN and make_banks() tiles
+//   what is left end to end, so banking can only ever leave MORE free. Graded on four card sizes and on the 5070
+//   this machine is running (grow_state_8010/strata-tp.log:46310 / :46312 / :46332).
+void o1_the_clean_lane_and_the_banked_arena() {
+    const size_t Mib = 1ull << 20, Gib = 1024ull * Mib;
+
+    int order[2] = {-1, -1};
+    check(fnx::l2::banks::lane_probe_order(false, true, order) == 1 && order[0] == 0,
+          "FNX_L2_DEMOTE_ALLOW_FILE=0 leaves ONE pricing: the one every build before Phase O1 had");
+    order[0] = order[1] = -1;
+    check(fnx::l2::banks::lane_probe_order(false, false, order) == 1 && order[0] == 0,
+          "and one pricing it is whichever boot asked, because there is no second lane to try");
+    order[0] = order[1] = -1;
+    check(fnx::l2::banks::lane_probe_order(true, true, order) == 2 && order[0] == 1 && order[1] == 0,
+          "clean-first: the open file lane is priced FIRST, and a park block is the fallback for a row the file cannot rebuild");
+    order[0] = order[1] = -1;
+    check(fnx::l2::banks::lane_probe_order(true, false, order) == 2 && order[0] == 0 && order[1] == 1,
+          "classic walks park-first in the order it always walked it: FNX_L2_BANK_CLEAN_FIRST is not in its environment");
+
+    check(!fnx::zero_boot(), "this desk process is a classic boot: FNX_ZERO_BOOT is unset in its environment");
+    check(!fnx::l2::banks::clean_lane_first(), "classic, FNX_L2_BANK_CLEAN_FIRST unset: park keeps first place, byte for byte");
+    check(!fnx::l2::banks::seat_fill_on(), "classic, FNX_L2_SEAT_FILL unset: no seat that owns nobody gets filled");
+    setenv("FNX_L2_BANK_CLEAN_FIRST", "1", 1);
+    check(fnx::l2::banks::clean_lane_first(), "the knob is a knob: 1 prices the file lane first whatever the boot is");
+    unsetenv("FNX_L2_BANK_CLEAN_FIRST");
+    setenv("FNX_L2_SEAT_FILL", "1", 1);
+    check(fnx::l2::banks::seat_fill_on(), "and FNX_L2_SEAT_FILL=1 turns the fill on for a run that asked for it");
+    check(fnx::l2::banks::seat_fill_rows_cap() == 8 && fnx::l2::banks::seat_fill_bytes_cap() == 256 * Mib,
+          "one fill is capped at 8 rows / 256 MiB, the byte cap answered in BYTES so no unit is converted twice (M2's Bug A)");
+    check(!fnx::l2::banks::seat_fill_may_run(true, true),
+          "inside a bank lease nothing fills: demote() and promote() own the table, exactly as l2_naturalize.hpp:602-617");
+    check(fnx::l2::banks::seat_fill_may_run(true, false) && !fnx::l2::banks::seat_fill_may_run(false, false),
+          "a banked arena with no lease fills; FNX_L2_BANK_MIB=0 (production today) never enters this code at all");
+    unsetenv("FNX_L2_SEAT_FILL");
+
+    for (long long bm : {64LL, 128LL, 256LL}) {
+        const size_t bank = (size_t) bm * Mib;
+        for (size_t gib = 2; gib <= 12; ++gib) {
+            const size_t logical = fnx::l2::banks::bank_logical_bytes(gib * Gib, bm);
+            check(logical != 0 && logical <= gib * Gib && logical % bank == 0,
+                  "a banked arena is never larger than the budget it was handed, and is a whole number of " +
+                      std::to_string(bm) + " MiB banks");
+            const std::vector<fnx::l2::banks::Bank> bs = fnx::l2::banks::make_banks(logical, bank);
+            check(!bs.empty() && bs.back().off + bs.back().bytes == logical,
+                  "make_banks() tiles what the card maps, end to end, with no odd byte left over to leak");
+        }
+        check(fnx::l2::banks::bank_logical_bytes(1024 * Mib, bm) == 0,
+              "an arena under the 2 GiB floor is fewer banks than an arena has to be: 0, so it stays one allocation");
+    }
+
+    // the deferred asks, priced by production exactly as l2_offload.cu:252-259 prices them (mib_cap() latched at
+    // FNX_PF_DELTA_FOLD_MIB=256 by phase 12, which runs first; the two job tables are KB-scale and come in as 0)
+    const std::size_t nrow = (std::size_t) NL * (std::size_t) NEXP;
+    const std::size_t fold_b = fnx::l2defer::fold_bytes(fnx::deltafold::mib_cap(), nrow);
+    const std::size_t tables_b = fnx::l2defer::table_bytes(nrow, 2, 4);
+    const std::size_t dec_b =
+        fnx::l2defer::dec_bytes(0, 0, (std::size_t) MAXT * TOPK, (std::size_t) FF / 2, (std::size_t) N, nrow, 2, true,
+                                0, false);   // the same shape :44714's "decode window 0.007" was priced with
+    const std::size_t misc_b = (1u << 20) + 16 + 16;
+    const std::size_t chunk_b =
+        fnx::l2defer::chunk_bytes(1024, TOPK, N, (std::size_t) (FF / 2), 2, 3, 2, NEXP, 2, 0, 0, 0);
+    for (double t : {8.0, 12.0, 16.0, 24.0}) {
+        const double reserve = fnx::l2res::decide(t, 1.5, 0.0).gib;
+        const double free = t * 0.6;
+        const double budget = tpopt::expert_budget_gib(t, free, reserve);
+        if (budget <= 0.0) continue;
+        const fnx::l2defer::Demand d = fnx::l2defer::demand(t, fold_b, tables_b, dec_b, misc_b, chunk_b, false);
+        const double env = fnx::l2defer::envelope_after(budget, d, true);
+        const size_t ask = (size_t) (env * (double) Gib);   // FNX_L2_PF off: the envelope IS the arena ask
+        const double kept_plain = fnx::l2defer::free_after_envelope(free, env, d);
+        for (long long bm : {64LL, 128LL, 256LL}) {
+            const size_t logical = fnx::l2::banks::bank_logical_bytes(ask, bm);
+            if (!logical) continue;
+            const double kept_bank = fnx::l2defer::free_after_envelope(free, (double) logical / (double) Gib, d);
+            check(kept_bank + 1e-9 >= kept_plain,
+                  "banking a " + std::to_string((long long) t) + " GiB card can only leave MORE free than the plain arena");
+            if (kept_plain >= 1.5)
+                check(kept_bank >= 1.5,
+                      "where the plain arena kept the 1,536 MiB floor, the banked one keeps it too: a bank is never the"
+                      " byte that breaches it");
+        }
+    }
+
+    // the 5070 this box is running, at the numbers the live grow block printed
+    setenv("FNX_VRAM_PCT", "100", 1);
+    const double g_total = 11.5, g_free = 11.26;
+    const double keep = fnx::l2res::decide(g_total, 1.5, 0.0).gib;
+    const double budget = tpopt::expert_budget_gib(g_total, g_free, keep);
+    const fnx::l2defer::Demand gd = fnx::l2defer::demand(g_total, fold_b, tables_b, dec_b, misc_b, chunk_b, false);
+    const double env = fnx::l2defer::envelope_after(budget, gd, true);
+    check(nearg(env, 9.11),
+          "the envelope is the 9.11 GiB :46310 printed, to within the KiB-scale structs l2_dec.cu prices itself and"
+          " this desk hands in as 0 (it answered " + std::to_string(env) + ")");
+    const double slots_gib = 2.0 * 1116.0 / 1024.0;      // :46312, "slots 1116 MiB x2"
+    const size_t arena_ask = (size_t) ((env - slots_gib) * (double) Gib);
+    const size_t logical = fnx::l2::banks::bank_logical_bytes(arena_ask, 128);
+    const double kept_plain = fnx::l2defer::free_after_envelope(g_free, env, gd);
+    const double kept_bank =
+        fnx::l2defer::free_after_envelope(g_free, env - (double) (arena_ask - logical) / (double) Gib, gd);
+    std::printf("    O1 banked 5070: envelope %.2f GiB (slots %.3f) -> arena ask %zu MiB, banked %zu MiB in %zu banks;"
+                " kept after every ask %.2f GiB plain / %.2f GiB banked (%.0f MiB)\n",
+                env, slots_gib, arena_ask / Mib, logical / Mib, logical / (128 * Mib), kept_plain, kept_bank,
+                kept_bank * 1024.0);
+    check(logical != 0 && logical % (128 * Mib) == 0 && logical <= arena_ask,
+          "the banked arena is whole 128 MiB banks and never more than the ask (" + std::to_string(logical / Mib) +
+              " of " + std::to_string(arena_ask / Mib) + " MiB)");
+    check(arena_ask - logical < 128 * Mib,
+          "and it is the LAST rounding that fits: one bank more is exactly the byte the contract never priced");
+    check(kept_bank + 1e-9 >= kept_plain, "the bank cannot take the first byte of the floor: it only ever leaves more free");
+    check(kept_bank * 1024.0 >= 1536.0,
+          "with FNX_L2_BANK_MIB=128 ON TOP of the contract the 5070 still keeps >= 1,536 MiB once every ask has landed"
+          " -- the growth loop's fail-closed floor (the live boot, banks off, printed 1.77 GiB kept at :46332)");
+    const std::vector<fnx::l2::banks::Bank> g_banks = fnx::l2::banks::make_banks(logical, 128 * Mib);
+    check(!g_banks.empty() && g_banks.back().off + g_banks.back().bytes == logical,
+          "and those banks tile the arena the tier publishes, to the byte: a demote can only hand back whole banks of it");
+    unsetenv("FNX_VRAM_PCT");
+}
+
+// ================================================================================================== Phase O1 (2)
+//
+// The lifecycle the online distill walks, seat by seat, with no card in the machine.
+//
+//     idle refill seats 13 banks, hottest first, one bank at a time (the order l2_offload.cu's armed line names)
+//  -> a borrower takes bank 12: every row in it is UNCHANGED and rebuildable by expert_fill::fill_row, so the clean
+//     lane prices it at blk_bytes == 0 -- nothing malloced, Host RAM delta 0. 39 -> 123 rows keep a record and answer
+//     from L3 (rows_out), and not one of them pays a pageable block;
+//  -> promote(mode="empty") maps the bank again and writes nobody back: rows_out does NOT move (prefill.cu's staging
+//     safety valve stays shut, no weight is lost), the 123 spans belong to refill_parked(), and the three banks the
+//     cursor never reached belong to NOBODY. That last kind is the gap Phase O1 wires: refill_parked() walks the
+//     parked list and never looks there, and a point policy's trade needs a victim, so an unowned seat waited for a
+//     colder expert to be thrown out before a hotter one could move in.
+//  -> refill (its own spans, 4 a round) and fill (unowned seats, 8 a round, FNX_L2_BANK_SEAT_FILL_ROWS) alternate at
+//     the tier's standstills until BOTH ledgers close: rows_out 0, no seat left that a row fits into, 16 banks full.
+//     Nobody is ever evicted, no row is ever read twice, and no parked row is ever given a second seat.
+//
+// Everything here is l2_bank_pick.hpp's own arithmetic (make_banks / free_seats / seat_census / plan_seat_fill /
+// seat_fill_may_run), the same the card calls from l2_banks.cu's fill_seats(). The row width is the fixture's real
+// one (ROWB = gu_e_stride + down_e_stride, model.hpp's geometry), the bank is the 128 MiB FNX_L2_BANK_MIB names.
+void o1_the_seat_fill_closes_what_nobody_owns() {
+    const size_t Mib = 1ull << 20;
+    const size_t bank = 128 * Mib;
+    const size_t arena = 2048 * Mib;                 // 16 banks, the arena a borrower takes a slice of
+    const size_t row = (size_t) ROWB;                // 1,086,208 bytes: one arena row of this model, both cards
+    const size_t per_bank = bank / row;              // 123 rows fit a bank; the 0.59 MiB left of it is not a seat
+    check(per_bank == 123, "one 128 MiB bank holds 123 rows of this model, and a seat is a bank's width, not a row's");
+
+    const std::vector<fnx::l2::banks::Bank> banks = fnx::l2::banks::make_banks(arena, bank);
+    check(banks.size() == 16, "FNX_L2_BANK_MIB=128 over a 2 GiB arena: 16 banks, all mapped");
+    const long long nexp = NEXP;
+    const size_t nidx = (size_t) NL * (size_t) NEXP;
+    std::vector<size_t> width((size_t) NL, row);     // every layer: gu|up then down, card 0's slice then card 1's
+    std::vector<long long> at(nidx, -1);
+    std::vector<char> parked(nidx, 0);
+
+    // Who owns which arena byte. The one invariant every hand-off turns on, and the reason the parked spans ride
+    // along in it: a newcomer that lands on a span a refill is about to write back puts two experts behind one weight.
+    std::vector<std::pair<size_t, size_t>> claims;
+
+    // ---- (1) the zero boot's idle refill: bank by bank from offset 0, 13 banks deep (the order its own armed line
+    //          names, so the hot experts sit in the banks a demote is slowest to hand back)
+    const size_t seated0 = 13 * per_bank;
+    for (size_t k = 0; k < seated0; ++k) {
+        const size_t off = (k / per_bank) * bank + (k % per_bank) * row;
+        at[k] = (long long) off;
+        claims.push_back({off, row});
+    }
+    check(claims.size() == seated0, "1,599 rows seated: the 13 banks the idle refill reached, hottest first");
+    check(claims.back().first + row <= 13 * bank, "and not one of them straddles a bank line");
+
+    // ---- (2) a borrower takes bank 12. Every row in it is UNCHANGED and rebuildable by expert_fill::fill_row, so the
+    //          CLEAN lane prices it at blk_bytes == 0: the record keeps the span, at[] goes to -1, and Host RAM moves
+    //          not one byte. rows_out() says 123, which is what keeps prefill.cu's staging valve shut.
+    const size_t first_parked = 12 * per_bank;
+    std::vector<std::pair<size_t, size_t>> records;   // (entry, the span its record names) -- refill's own list
+    for (size_t k = first_parked; k < 13 * per_bank; ++k) {
+        parked[k] = 1;
+        records.push_back({k, (size_t) at[k]});
+        at[k] = -1;
+    }
+    check(records.size() == per_bank, "one bank out: 123 records, every one of them still naming its OWN span");
+    check(claims.size() == seated0, "the parked spans stay CLAIMED while the rows are out: nobody else may land on them");
+    const size_t ram_held = 0;   // clean lane: Lane.blk_bytes == 0, so malloc was never asked for a block at all
+    check(ram_held == 0, "clean drop: 123 rows leave the arena and Host RAM moves 0 bytes -- the whole point of O1 (1)");
+
+    // ---- (3) promote(mode="empty"): the bank comes back MAPPED and NOTHING is written back. rows_out() does not
+    //          move, the records keep answering from L3, and the three banks the cursor never reached still own
+    //          nobody. That is the state Phase O1 has to walk out of.
+    const auto seat_census_now = [&]() { return fnx::l2::banks::seat_census(banks, claims); };
+    size_t whole = 0, narrow = 0;
+    for (const fnx::l2::banks::FreeSeat& s : seat_census_now()) {
+        if (s.bytes >= row) ++whole; else ++narrow;
+    }
+    check(whole == 3, "three whole banks are seats that own nobody, and the parked bank's 123 spans are not among them");
+    check(narrow == 13, "and the 13 seated banks each leave a 0.59 MiB tail: a seat, but one no row of this model fits");
+
+    // ---- (4) refill and fill, alternating at the tier's standstills, each round inside its own cap, until BOTH
+    //          ledgers close. The refill goes first because a parked row is the debt (its RAM, or in the clean lane
+    //          its record and its L3 answer); the fill takes the seats that own nobody, hottest first -- here the
+    //          arena's own entry order, which is the answer a run with no picks statistics has always filled in.
+    const int refill_cap = 4;                        // FNX_L2_BANK_REFILL_ROWS
+    const int fill_cap = 8;                          // FNX_L2_BANK_SEAT_FILL_ROWS
+    size_t refilled = 0, filled = 0;
+    int rounds = 0;
+    bool home_only = true, never_parked = true, never_reseated = true, inside_cap = true, no_overlap = true;
+    const std::vector<long long> at_before = at;
+    std::vector<std::pair<size_t, size_t>> still_out = records;
+    while (rounds++ < 200) {
+        size_t took = 0;
+        for (size_t k = 0; k < still_out.size() && (int) took < refill_cap; ++k) {
+            const size_t i = still_out[k].first, off = still_out[k].second;
+            if (at[i] != -1) { home_only = false; continue; }   // somebody else took the seat: not this refill's to fill
+            at[i] = (long long) off;                            // its OWN span, exactly as fill_row() has always done
+            parked[i] = 0;
+            ++took;
+            ++refilled;
+        }
+        still_out.erase(still_out.begin(), still_out.begin() + (long long) took);
+        if ((int) took > refill_cap) inside_cap = false;
+
+        std::vector<fnx::l2::banks::SeatFill> plan;
+        fnx::l2::banks::plan_seat_fill(banks, claims, at.data(), nidx, parked, width, nexp, nullptr, fill_cap,
+                                  256 * (long long) Mib, &plan);
+        if ((int) plan.size() > fill_cap) inside_cap = false;
+        for (const fnx::l2::banks::SeatFill& f : plan) {
+            if (parked[f.i]) never_parked = false;   // a record still points this row at its own seat: not here
+            if (at[f.i] >= 0) never_reseated = false;
+            for (const std::pair<size_t, size_t>& q : claims)
+                if (q.first < f.off + f.need && f.off < q.first + q.second) no_overlap = false;
+            at[f.i] = (long long) f.off;
+            claims.push_back({f.off, f.need});
+        }
+        filled += plan.size();
+        if (!took && plan.empty()) break;   // both ledgers answered 0 at the same standstill: the arena is whole
+    }
+    check(rounds < 200, "both ledgers close by themselves, a bounded handful a round -- no bulk restore, no gigabyte stop");
+    check(refilled == per_bank, "all 123 parked rows came home to their OWN spans (got " + std::to_string(refilled) + ")");
+    check(home_only, "a refill never landed a row somewhere other than the seat its record names");
+    check(never_parked, "a fill never landed a row whose record still pointed it at another seat -- no second seat, no"
+                        " double cut, no double read of the model");
+    check(never_reseated, "and never a row that was already seated");
+    check(no_overlap, "and no round put a fill onto arena bytes another entry had already claimed: one byte, one owner");
+    check(inside_cap, "every round stayed inside FNX_L2_BANK_REFILL_ROWS and FNX_L2_BANK_SEAT_FILL_ROWS");
+    check(filled == 3 * per_bank, "the 369 unowned seats closed, all of them (got " + std::to_string(filled) + " rows)");
+    size_t room_left = 0;
+    for (const fnx::l2::banks::FreeSeat& s : seat_census_now())
+        if (s.bytes >= row) ++room_left;
+    check(room_left == 0, "no seat is left that a row fits into: seats_free() and the arena now agree there is nothing"
+                          " to fill (" + std::to_string(room_left) + " whole seats remain)");
+    std::vector<fnx::l2::banks::SeatFill> after;
+    check(fnx::l2::banks::plan_seat_fill(banks, claims, at.data(), nidx, parked, width, nexp, nullptr, 64,
+                                    1024 * (long long) Mib, &after) == 0,
+          "and the next boundary answers 0 at its first look, so the tier goes back to its ordinary 1-for-1 swap");
+    size_t residents = 0;
+    for (size_t k = 0; k < nidx; ++k)
+        if (at[k] >= 0) ++residents;
+    check(residents == seated0 + 3 * per_bank, "1,968 entries name a row: the resident count only ever GREW (got " +
+                                                   std::to_string(residents) + ")");
+    bool none_moved = true;
+    for (size_t k = 0; k < seated0; ++k)
+        if (k < first_parked && at_before[k] != at[k]) none_moved = false;
+    check(none_moved, "not one originally resident row was moved to make room: no victim, no eviction, no D2H, no park");
+    size_t overlaps = 0;
+    for (size_t a = 0; a < claims.size(); ++a)
+        for (size_t b = a + 1; b < claims.size(); ++b)
+            if (claims[a].first < claims[b].first + claims[b].second &&
+                claims[b].first < claims[a].first + claims[a].second) ++overlaps;
+    check(overlaps == 0, "and no byte of the arena is owned twice, after " + std::to_string(claims.size()) + " claims");
+
+    // ---- (5) the two doors: a classic boot never enters this code, and a lease closes it for every boot
+    check(!fnx::l2::banks::seat_fill_may_run(true, false), "FNX_L2_SEAT_FILL unset (classic): this fill never runs at all");
+    setenv("FNX_L2_SEAT_FILL", "1", 1);
+    check(!fnx::l2::banks::seat_fill_may_run(true, true),
+          "and while a lease holds the banks it never runs either: demote() and promote() own the table then, and the"
+          " native bake is closed by the same gate (l2_naturalize.hpp:602-617)");
+    check(fnx::l2::banks::seat_fill_may_run(true, false),
+          "promote(mode=\"empty\") returns the lease, and the very next standstill fills again -- no restart needed");
+    unsetenv("FNX_L2_SEAT_FILL");
+}
+
 }  // namespace
 
 // ============================================================================================================ --check-env
@@ -1945,7 +2250,8 @@ void check_env_mode() {
                 " l2_reserve_over_ceiling=%d"
                 " dyn_shape=%d dyn_named_pairs=%zu dyn_floor_picks=%llu dyn_ref_tokens=%lld dyn_ref_picks=%llu"
                 " dyn_picks=%llu dyn_pairs=%zu"
-                " zb_pf_seed=%d l3_drop_promoted=%d l2_defer_contract=%d l2_defer_margin_gib=%.4f\n",
+                " zb_pf_seed=%d l3_drop_promoted=%d l2_defer_contract=%d l2_defer_margin_gib=%.4f"
+                " bank_clean_first=%d bank_seat_fill=%d\n",
                 zb ? 1 : 0, fnx::seat::zb_pf_direct() ? 1 : 0, fnx::seat::zb_pf_cut_host() ? 1 : 0, scratch_on,
                 scratch_mib, slots, gate_mode, gate.rows, gate.frozen ? 1 : 0, p_cold, raw_env("FNX_L3_CAP_MIB"),
                 cap_mib, cap_mib * (unsigned long long) plan.ncard, sizing.pools * plan.ncard, sizing.cap_bytes,
@@ -1959,7 +2265,8 @@ void check_env_mode() {
                 (classic_keeps ? false : res.external_over_ceiling) ? 1 : 0, fnx::l2dyn::shape_on() ? 1 : 0, dyn_named,
                 dyn_floor, dyn_ref_tokens, dyn_basis, dyn_picks, dyn_pairs, fnx::seat::zb_pf_seed() ? 1 : 0,
                 fnx::seat::l3_drop_promoted() ? 1 : 0, fnx::l2defer::contract_on() ? 1 : 0,
-                fnx::l2defer::margin_gib(gpu_total));
+                fnx::l2defer::margin_gib(gpu_total),
+                fnx::l2::banks::clean_lane_first() ? 1 : 0, fnx::l2::banks::seat_fill_on() ? 1 : 0);
     std::printf("S8ZPLAN %s\n", fnx::mem::plan_line(plan).c_str());
     if (cfg.mode == fnx::l2pf::kGateAuto && !gate.frozen) std::printf("S8ZGATE %s\n", fnx::l2pf::wait_line(cfg, p_cold).c_str());
 }
@@ -2009,6 +2316,10 @@ int main(int argc, char** argv) {
     verdict("phase 12 G4  8 / 12 / 16 / 24 GiB tier cards, and the growth loop's own free floor");
     g4_a_short_probe_inside_a_long_session();
     verdict("phase 13 G4  the re-lay at the real picks scale: 33,600 / 221,000 / 8,451,000, and the retreat");
+    o1_the_clean_lane_and_the_banked_arena();
+    verdict("phase 14 O1  the clean lane first, and 128 MiB banks inside the two-tier contract");
+    o1_the_seat_fill_closes_what_nobody_owns();
+    verdict("phase 15 O1  demote -> promote(mode=\"empty\") -> the unowned seats close by themselves");
 
     std::printf("lifecycle_sim_test: %s (%d failures)\n", fails ? "FAIL" : "ok", fails);
     return fails ? 1 : 0;

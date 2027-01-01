@@ -277,6 +277,14 @@ class ThreeLayerContractTestCase(unittest.TestCase):
                          " a 1.50 GiB reservation and the growth loop stopped distilling\n%s" % answer)
         self.assertAlmostEqual(float(answer["l2_defer_margin_gib"]), 0.24, places=3,
                                msg="the runtime margin for a 12 GiB card is 2 %% of it: %s" % answer)
+        # Phase O1: the clean lane and the unowned-seat fill default to THE BOOT, so a full-auto grow boot reaches
+        # the engine with both ON. Nothing in the plan set these two names -- l2_bank_pick.hpp answered them from
+        # fnx::zero_boot(), which is exactly the seam that hid Bug A.
+        self.assertEqual(answer["bank_clean_first"], "1",
+                         "a zeroboot-grow boot did not price the clean lane first: %s" % answer)
+        self.assertEqual(answer["bank_seat_fill"], "1",
+                         "a zeroboot-grow boot left promote(mode=\"empty\")'s empty seats with nobody to close them: %s"
+                         % answer)
         self.assertEqual(answer["pool_too_small"], "0")
         self.assertEqual(answer["pool_no_pool"], "0")
         # 8 GiB, not 10: Step 8z M3 column 3 rebands the pool on purpose. The v3 A/B's Case 1 arm took a 14.4 GiB
@@ -329,6 +337,10 @@ class ThreeLayerContractTestCase(unittest.TestCase):
         self.assertEqual(answer["plan_ok"], "1", "a named 6144 + 24 has to pass the plan on this box")
         self.assertEqual(answer["pool_too_small"], "0")
         self.assertEqual(answer["zero_boot"], "1")
+        # Phase O1: the operator named pool bound, lock ceiling, swap and CPU share -- NOT the bank knobs, so they
+        # follow the boot. A named arm that banks must still price clean first and close its own seats.
+        self.assertEqual(answer["bank_clean_first"], "1", "a named arm lost the clean lane: %s" % answer)
+        self.assertEqual(answer["bank_seat_fill"], "1", "a named arm lost the seat fill: %s" % answer)
 
     def test_switch_classic_strips_every_knob_the_engine_would_otherwise_read(self):
         """Case 3: the classic route must reach the engine with NO growth knob alive.
@@ -347,7 +359,12 @@ class ThreeLayerContractTestCase(unittest.TestCase):
                      "FNX_MLOCK_ORDER", "FNX_MLOCK_TOK_MIN_MIB", "STRATA_TP_MLOCK_MAX_GIB",
                      "STRATA_TP_MEM_SWAP_MAX", "STRATA_TP_CPU_PCT", "STRATA_TP_MEM_CAP_GIB", "FNX_CPU_PCT",
                      "FNX_ZB_PF_SEED", "FNX_L3_DROP_PROMOTED", "FNX_L2_DYN_SHAPE", "FNX_L2_DYN_MIN_GAIN_PT",
-                     "FNX_L2_DYN_SHAPE_REF_TOKENS", "FNX_L2_RESERVE_GIB", "FNX_L2_EXTERNAL_RESERVE_GIB"):
+                     "FNX_L2_DYN_SHAPE_REF_TOKENS", "FNX_L2_RESERVE_GIB", "FNX_L2_EXTERNAL_RESERVE_GIB",
+                     # Phase O1's four. Their DEFAULT is fnx::zero_boot(), so a value an operator left in a shell
+                     # must not follow the automatic fallback into classic; FNX_L2_BANK_MIB itself is a knob classic
+                     # reads as well, and stays out of the strip list on purpose.
+                     "FNX_L2_BANK_CLEAN_FIRST", "FNX_L2_SEAT_FILL", "FNX_L2_BANK_SEAT_FILL_ROWS",
+                     "FNX_L2_BANK_SEAT_FILL_MIB"):
             self.assertIn(name, unsets, "%s is not stripped for classic:\n%s" % (name, plan))
             self.assertNotIn("%s=" % name, plan, "%s is still being set for classic" % name)
         # the launcher resolved these names; the classic strip list must cover every one of them that is a knob
@@ -376,6 +393,14 @@ class ThreeLayerContractTestCase(unittest.TestCase):
                                msg="classic's unset reserve is no longer 2.0 GiB: %s" % answer)
         self.assertAlmostEqual(float(answer["l2_reserve_gib"]), 2.0, places=3,
                                msg="classic keeps 2.0 GiB whatever the external floor says: %s" % answer)
+        # Phase O1: the same rule one layer further down. clean_lane_first() / seat_fill_on() default to
+        # fnx::zero_boot(), so a STRIPPED environment must reach classic with the park-first lane it has always
+        # priced in and with no seat fill at all -- one flipped byte here is a demote that parks RAM classic never
+        # paid for.
+        self.assertEqual(answer["bank_clean_first"], "0",
+                         "a stripped environment priced the clean lane first under classic: %s" % answer)
+        self.assertEqual(answer["bank_seat_fill"], "0",
+                         "a stripped environment filled seats classic never had: %s" % answer)
 
 
     # ---- Step 8z M3: the four figures the v3 A/B left on the table, checked across the hand-offs -----------------

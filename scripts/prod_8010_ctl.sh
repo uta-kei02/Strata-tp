@@ -146,7 +146,7 @@ LOOP_LOG="${LOOP_LOG:-$STATE_DIR/grow_loop.log}"
 TOOLS="$REPO/tools"
 PY="${STRATA_TP_PYTHON:-/run/media/utamaru/SSD-PUTU3C/strata_env/venv/bin/python3}"
 
-GROW_BIN_MD5="${GROW_BIN_MD5:-4a37856c91c3dc789682304c18693ab1}"  # logs/tmp/s8z_gen_m3c_gateB.txt（Step 8z 汎用化 M3c の host 側だけ。SASS は 0 行差分）
+GROW_BIN_MD5="${GROW_BIN_MD5:-6634cdbfaf9d03e5b5640f87492835a8}"  # logs/tmp/s8z_o1_gateB.txt（Step 8z Phase O1 の host 側だけ。SASS は 0 行差分）
 GROW_SEATS="${GROW_SEATS:-24:370,40:449,27:311,44:402,3:78,15:494}" # logs/tmp/s8b18_loop/live/engine_online.log で実発火
 GROW_RANK="${GROW_RANK:-1}"
 # FNX_ZB_SWAP_FLOOR_MIB の C++ 既定は Step 2A-1 で「増分判定」になった（zero_boot.hpp:478-530 の parse_swap_gate:
@@ -189,6 +189,10 @@ GROW_KNOBS=(FNX_ZERO_BOOT FNX_ZERO_BOOT_HYDRATE FNX_ZERO_BOOT_HYDRATE_ROWS FNX_Z
             FNX_ZB_PF_SEED FNX_L3_DROP_PROMOTED FNX_L2_DYN_SHAPE FNX_L2_DYN_MIN_GAIN_PT
             FNX_L2_DYN_SHAPE_REF_TOKENS FNX_L2_EXTERNAL_RESERVE_GIB FNX_L2_RESERVE_GIB
             FNX_L2_DEFER_CONTRACT FNX_L2_DEFER_MARGIN_GIB
+            # Phase O1（オンライン蒸留 1 段目）: clean レーン先行と非 park 空席リフィル。既定は fnx::zero_boot と同一
+            # なので grow 専用。運用者が shell へ置いたままフォールバックすると classic が「classic が知らない
+            # ゼロブートの約束」で走るため、名前ごと消す（FNX_L2_BANK_MIB 自体は classic も読むので据え置き）。
+            FNX_L2_BANK_CLEAN_FIRST FNX_L2_SEAT_FILL FNX_L2_BANK_SEAT_FILL_ROWS FNX_L2_BANK_SEAT_FILL_MIB
             STRATA_SOLVER_PYTHON CUDA_LAUNCH_BLOCKING)
 
 # classic へ渡さない物は GROW_KNOBS では足りない（2026-12-31 の Step 1 実測で、grow 起動の 11.5 s 失敗から自動

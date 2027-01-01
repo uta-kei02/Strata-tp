@@ -10,6 +10,8 @@
 #include "../../tpopt/tp_opt.hpp"
 #include "l2_dec.hpp"
 #include "l2_banks.hpp"
+#include "l2_bank_pick.hpp"   // Step 8z Phase O1: the seat fill's knobs and its pure planner, read here so the engine
+                              // and tools/l2_bank_pick_test.cpp answer the same question from one parser
 #include "l2_fold.hpp"
 #include "l4_bank.hpp"   // FNX_L4_BANK_FILL: an arena row the ledger says a cut bank holds comes out of one pread, not out of the mother ship
 #include "l2_fill_order.hpp"
@@ -270,6 +272,106 @@ bool dec_maps() {
     for (int t = 0; t < NCARD; ++t)
         if (!dec::map(t)) return false;
     return true;
+}
+
+// ------------------------------------------------------------------ Step 8z Phase O1 (2): a seat that owns nobody, and who hands it bytes
+//
+// A demote that priced a row clean, and the promote that hands those banks back in mode="empty", leave the arena
+// holding mapped memory that owns nobody. Two kinds of seat come out of that, and only one of them is anybody's to
+// fill:
+//
+//   * a row THIS lease parked still has its record in s.out, and banks::refill_parked() owns its return -- that
+//     stays the priority, because the RAM held for it is being paid for right now;
+//   * a span nobody owns at all -- the tail the idle refill's cursor walked past, and every span whose record went
+//     stale (drop_stale()) while its expert was answered from L3 -- had no filler at all. refill_parked() walks the
+//     parked list and never looks here, and a point policy's trade needs a VICTIM, so an unowned seat waited for a
+//     colder expert to be thrown out of the tier before a hotter one could move in. seats_free() counts the first
+//     kind, which is why a caller must not gate on it: the arena tail answers 0 there and is still a seat.
+//
+// fill_empty_seats() is the one call the three standstills make: a pass boundary's re-lay (before its 1-for-1
+// trade), a 2Q round (before its trade), and the idle refill. banks::fill_seats() decides WHERE a row goes --
+// hottest first, the smallest seat that fits, seated rows and parked spans both left alone, rows and bytes both
+// capped -- and the three functions below decide WHAT it can hand over cheaply: the L3 pool's page-locked row,
+// asked with peek() and never with ensure(). ensure() would spend the pool's bound on a row nobody has decoded yet,
+// and that bound is the decode's (l3_pool.hpp's peek comment is the same rule the prompt pass follows). A row the
+// pool is not holding falls through, inside fill_seats(), to the model's own file or its cut bank -- the bytes are
+// read ONCE, into the copy, and never through a host duplicate. The copy into the arena is always a cudaMemcpy:
+// a bank is mapped with CU_MEM_LOCATION_TYPE_DEVICE and no host access at all (l2_banks.cu:173-192), so writing it
+// from the CPU is not slow, it is a wrong answer.
+//
+// Three doors, every one of them shut for a run that did not ask for this:
+//   * banks::enabled() -- with FNX_L2_BANK_MIB=0 (the default) there is no banked arena and not one branch moves;
+//   * banks::seat_fill_on() -- FNX_L2_SEAT_FILL, whose default is fnx::zero_boot(), so a classic run never gets here;
+//   * banks_lease -- a borrower holds banks, the bank table is being rewritten under that lease, and the native
+//     bake closes the same way (l2_naturalize.hpp:602-617). fill_seats() asks again under its own try_lock, so a
+//     demote or promote mid-crossing is skipped rather than waited on: the lock order stays lease -> table, and this
+//     function never takes the lease's mutex itself.
+ColdPool* seat_pool(void* ctx, int layer, int card) {
+    if (!ctx || layer < 0 || layer >= NL || card < 0 || card >= NCARD) return nullptr;
+    Model& m = *static_cast<Model*>(ctx);
+    const CardW& cw = m.cards[(size_t) card];
+    if ((size_t) layer >= cw.cold_pool.size()) return nullptr;
+    ColdPool* cp = cw.cold_pool[(size_t) layer].get();
+    return cp && cp->pool ? cp : nullptr;
+}
+
+// The pool's row, pinned for exactly as long as the copy reads it. Null means "not here right now" -- never a claim,
+// never a build, never a victim -- which is what keeps a seat fill from being a second page-locked copy of the model.
+const char* pool_row_for_seat(void* ctx, int layer, int expert, int card, size_t* bytes) {
+    if (bytes) *bytes = 0;
+    ColdPool* cp = seat_pool(ctx, layer, card);
+    if (!cp) return nullptr;
+    const char* row = nullptr;
+    if (cp->pool->peek(expert, &row) != fnx::l3::OK || !row) return nullptr;
+    if (bytes) *bytes = cp->geo.gs + cp->geo.ds;   // the pool's row IS this card's slice, at the width the arena sized
+    return row;
+}
+
+// keep = true, the same give-back a peek() asks for: the bytes are the file's, and a seat fill must never hand the
+// pool a reason to evict a row the decode is living on.
+void pool_row_put_back(void* ctx, int layer, int expert, int card, const char* row) {
+    if (!row) return;
+    if (ColdPool* cp = seat_pool(ctx, layer, card)) cp->pool->release(expert, true);
+}
+
+// One bounded seat fill, from the one place that knows how to log it. `heat` is the caller's ranking (higher first,
+// 0 = "not wanted"), or null for the arena's own entry order -- what a run with no statistics has always filled in.
+long long fill_empty_seats(Model& m, const unsigned long long* heat, int max_rows, long long max_bytes,
+                           const char* who) {
+    if (max_rows <= 0 || max_bytes <= 0) return 0;
+    if (!banks::enabled()) return 0;
+    if (!banks::seat_fill_on()) return 0;
+    if (banks_lease.load(std::memory_order_acquire) > 0) return 0;
+
+    banks::SeatSupply supply;
+    supply.acquire = &pool_row_for_seat;
+    supply.release = &pool_row_put_back;
+    supply.ctx = &m;
+    std::string why;
+    const long long landed = banks::fill_seats(m, heat, max_rows, max_bytes, &supply, why);
+
+    // A seat fill runs at a standstill and lands a bounded handful, so a long run says something every so often
+    // rather than every boundary; a reason it landed NOTHING is said once, like every other off-message here.
+    static const long long kSeatFillLogRows = 64;
+    static long long landed_total = 0, said_at = 0;
+    static std::map<std::string, bool> said_why;
+    if (landed <= 0) {
+        if (who && *who && !why.empty() && !said_why[why]) {
+            said_why[why] = true;
+            std::fprintf(stderr, "fnx: l2: seat fill (%s): %s%c", who, why.c_str(), 10);
+        }
+        return 0;
+    }
+    landed_total += landed;
+    if (said_at == 0 || landed_total >= said_at + kSeatFillLogRows) {
+        said_at = landed_total;
+        // every number under its own label: the MiB here is the CALLER's cap, not a measurement of what landed
+        std::fprintf(stderr, "fnx: l2: seat fill (%s): %lld rows landed in arena seats that owned nobody, inside this "
+                             "call's %.1f MiB cap (%lld rows so far; %lld rows still answering from L3, "
+                             "FNX_L2_SEAT_FILL=0 for none of it)\n",
+                     who, landed, (double) (max_bytes / (double) MIB), landed_total, banks::rows_out());
+    }
+    return landed;
 }
 
 }  // namespace
@@ -2112,6 +2214,19 @@ void boundary(Model& m) {
         static const long long mib_cap = refill_cap("FNX_L2_BANK_REFILL_MIB", 96, 1024);
         if (rows_cap > 0 && mib_cap > 0) filled = banks::refill_parked(m, (int) rows_cap, mib_cap * (long long) MIB);
     }
+    // Step 8z Phase O1 (2): the seats that own NOBODY. rows_out() and seats_free() both count the parked records a
+    // refill above owns, so a span with no record -- the arena tail, or a record drop_stale() retired -- is invisible
+    // to those numbers and had nothing filling it. Same safe budget as the parked refill above, same one call from
+    // the same standstill, and nothing at all for a run with FNX_L2_BANK_MIB off or FNX_L2_SEAT_FILL=0.
+    // No ranking is named here, so the arena's own entry order decides: at a decode standstill this round has no
+    // pick map to read, and an unowned seat filled with ANY row is a row the next window stops fetching from L3.
+    int seat_rows = 0;
+    long long seat_landed = 0;
+    if (fill) {
+        seat_rows = (int) refill_cap("FNX_L2_BANK_REFILL_ROWS", 4, 64);
+        const long long seat_mib = refill_cap("FNX_L2_BANK_REFILL_MIB", 96, 1024);
+        seat_landed = fill_empty_seats(m, nullptr, seat_rows, seat_mib * (long long) MIB, "2Q boundary");
+    }
     if (!live_now) return;
 
     // The long check of everything a card reads, at a standstill and once every kReportEvery rounds. It waits for
@@ -2129,7 +2244,12 @@ void boundary(Model& m) {
     // is worth more than the swap: fill it, and take the trade next round. The order is self-limiting, not a stall -
     // a refill that lands nothing (no RAM ready, a lease crossing, the cap reached) reports 0 and trading resumes,
     // and once the seats are gone seats_free() says so and nothing is held back any more.
-    if (room > 0 && trade && !(filled > 0 && banks::seats_free() > 0)) {
+    // Phase O1 (2) widens that same rule to the seats seats_free() cannot see: a seat fill that landed its WHOLE cap
+    // is a fill with seats still behind it, so this round lands rows and the trade waits for the next one. A fill
+    // that landed less than its cap found no seat left that a row fits into (or a supply that could not answer), and
+    // trading resumes on the spot -- so the deferral is bounded by the caps, never by the arena.
+    const bool seats_wait = banks::seats_free() > 0 || seat_landed >= (long long) seat_rows;
+    if (room > 0 && trade && !((filled > 0 || seat_landed > 0) && seats_wait)) {
         std::vector<Pair> pick;
         g.core.select((int) g.round, c.at.data(), g.cls.data(), g.l1.data(), room,
                       g.scan_n ? g.scan.data() : nullptr, g.scan_n, pick, banks::parked_bits(),
@@ -3982,6 +4102,29 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
     const auto first_tier_holds = [&](size_t i) {
         return holds_slot(i) || (zb_relay && plan_holds_row(zb_plan, i));
     };
+    // ---- Step 8z Phase O1 (2): empty seats BEFORE this pass's 1-for-1 trade.
+    //
+    //      The trade below needs a victim: it frees a resident row to seat a hot one. A seat that owns nobody needs
+    //      no victim at all, so a hot row that could go there is worth MORE than the same row bought with a victim -
+    //      and until now the trade ran first, took the victim, and left the unowned seat for the next pass. Filling
+    //      it here is also what makes the trade's own candidate list shrink by itself: plan_seat_fill() skips every
+    //      entry at[i] >= 0, so a row this landed is no longer a newcomer, and once the seats close this boundary
+    //      falls through to the 1-for-1 swap it always ran.
+    //
+    //      The ranking is this look's heat, with one subtraction: a row a card already answers from its own VRAM
+    //      (a live first-tier slot, or the zero boot's seat plan) is not this tier's to warm, exactly as the trade's
+    //      may_be_newcomer says. plan_seat_fill() treats a named heat of 0 as "not wanted", so the subtraction is
+    //      the same fact stated once. The caps are the policy's own: FNX_L2_DYN_N bounds one re-lay's pairs, so it
+    //      bounds one seat fill's rows too (FNX_L2_BANK_SEAT_FILL_ROWS/MIB cap it from the other side, and the
+    //      smaller of the two wins). Nothing about the trade changes, and its tally baseline (`last`) is not moved
+    //      here, so a boundary that only filled seats loses none of its picks.
+    std::vector<unsigned long long> seat_heat(heat);
+    for (size_t i = 0; i < nidx; ++i)
+        if (first_tier_holds(i)) seat_heat[i] = 0;
+    int seat_rows = banks::seat_fill_rows_cap();
+    if (dyn_swap_n() > 0 && (long long) seat_rows > dyn_swap_n()) seat_rows = (int) dyn_swap_n();
+    fill_empty_seats(m, seat_heat.data(), seat_rows, banks::seat_fill_bytes_cap(), "pass boundary");
+
     // ---- how one expert of each layer is laid out, on every card and in the arena. A re-lay puts the newcomer's
     //      bytes where the victim's row sits, so the two must be described alike: the pool's row (dn_off,
     //      slot_bytes) and the host row's two strides must agree, and the arena row must be the cards' slices packed
@@ -4736,6 +4879,14 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
         const long long mib_cap = q2::refill_cap("FNX_L2_BANK_REFILL_MIB", 96, 1024);
         if (rows_cap > 0 && mib_cap > 0) banks::refill_parked(m, (int) rows_cap, mib_cap * (long long) MIB);
     }
+    // ... and the seats that own nobody, which rows_out() does not count (Phase O1). A re-lay that stopped early -
+    // no pair worth a victim, the file share spent - still reached this standstill, and the seats are still there.
+    {
+        const long long rows_cap = q2::refill_cap("FNX_L2_BANK_REFILL_ROWS", 4, 64);
+        const long long mib_cap = q2::refill_cap("FNX_L2_BANK_REFILL_MIB", 96, 1024);
+        if (rows_cap > 0 && mib_cap > 0)
+            fill_empty_seats(m, nullptr, (int) rows_cap, mib_cap * (long long) MIB, "pass boundary");
+    }
 }
 
 
@@ -4943,6 +5094,18 @@ int idle_fill(Model& m, int max_rows) {
         c.moved += need;
         cursor = seat.off + need;
         ++placed;
+    }
+
+    // Step 8z Phase O1 (2): the cursor only ever walks FORWARD, so a hole behind it -- a bank a promote handed back
+    // as an empty seat, or a span whose parked record went stale -- is not this loop's to fill, and nothing else
+    // ever filled it either. Same safe budget as the parked refill the two point policies use, asked at the same
+    // standstill this tick already reached, and it never touches the cursor or c.moved: the untouched tail a card's
+    // own demotion writes into stays exactly where demote_room says it is.
+    {
+        const long long rows_cap = q2::refill_cap("FNX_L2_BANK_REFILL_ROWS", 4, 64);
+        const long long mib_cap = q2::refill_cap("FNX_L2_BANK_REFILL_MIB", 96, 1024);
+        if (rows_cap > 0 && mib_cap > 0)
+            fill_empty_seats(m, nullptr, (int) rows_cap, mib_cap * (long long) MIB, "idle refill");
     }
 
     static long long placed_total = 0, said_at = 0;

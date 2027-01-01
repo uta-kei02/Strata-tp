@@ -4,8 +4,11 @@
 //   3. pick_banks() hands back the COLDEST banks first and stops at the ask: an ask of 0 takes nothing, headroom it can
 //      already cover takes nothing, and a row this call will not drop pins its banks (a partial demotion never pays for
 //      a warm expert it did not need, and nothing is ever lost - every row that goes is named).
+//   4. Step 8z Phase O1: which lane a demote prices FIRST (lane_probe_order), the arena a banked tier really takes
+//      (bank_logical_bytes), and who lands in a seat that owns nobody (plan_seat_fill / seat_census / seat_fill_may_run).
 // Exit 0 when all pass; each failure printed.
 #include <cstdio>
+#include <cstdlib>      // Phase O1: the two new knobs are graded from the environment as well as from their arguments
 #include <string>
 #include <utility>
 #include <vector>
@@ -448,6 +451,223 @@ int main() {
         check(park_is_stale(130 * MiB), "a re-lay gave the row its own seat: the parked copy is the last caller");
         check(park_is_stale(0), "offset 0 is a seat like any other");
         check(!park_is_stale(-1), "no seat yet: L3 still owns the row, and the valve stays shut");
+    }
+
+    // ---- 4. Phase O1 (1): which pricing demote() walks FIRST, and the arena a banked tier really takes.
+    //
+    // The order is the whole Phase O1 (1) fix: a zero boot page-locked almost nothing at load, so pricing the park
+    // lane first paid a Host RAM duplicate for every row the model's own file was about to answer. l2_banks.cu's
+    // demote() walks exactly what lane_probe_order() writes, so this table IS the card's order.
+    {
+        int order[2] = {-1, -1};
+        check(lane_probe_order(false, true, order) == 1 && order[0] == 0,
+              "a shut file lane (FNX_L2_DEMOTE_ALLOW_FILE=0) leaves ONE pricing, the one every build had");
+        order[0] = order[1] = -1;
+        check(lane_probe_order(false, false, order) == 1 && order[0] == 0, "a shut file lane is one pricing either way");
+        order[0] = order[1] = -1;
+        check(lane_probe_order(true, true, order) == 2 && order[0] == 1 && order[1] == 0,
+              "clean-first: the open file lane is priced FIRST and park is the fallback");
+        order[0] = order[1] = -1;
+        check(lane_probe_order(true, false, order) == 2 && order[0] == 0 && order[1] == 1,
+              "park-first is what a classic boot still walks, in the order it always walked it");
+
+        // the two new knobs, both spellings of the default. THIS process runs with FNX_ZERO_BOOT unset -- which is
+        // what `switch classic` and the automatic fallback leave behind -- so an unset knob must answer the old way.
+        check(!clean_lane_first(), "classic, FNX_L2_BANK_CLEAN_FIRST unset: park keeps its place, byte for byte");
+        setenv("FNX_L2_BANK_CLEAN_FIRST", "1", 1);
+        check(clean_lane_first(), "and a grow run that names the knob prices the file lane first");
+        setenv("FNX_L2_BANK_CLEAN_FIRST", "not a number", 1);
+        check(!clean_lane_first(), "an unparseable value keeps the boot's default instead of throwing");
+        unsetenv("FNX_L2_BANK_CLEAN_FIRST");
+        check(!seat_fill_on(), "classic, FNX_L2_SEAT_FILL unset: no seat gets filled");
+        setenv("FNX_L2_SEAT_FILL", "1", 1);
+        check(seat_fill_on(), "the knob turns the fill on for a boot that asked for it");
+        unsetenv("FNX_L2_SEAT_FILL");
+        check(seat_fill_rows_cap() == 8 && seat_fill_rows_cap() >= 0, "the rows cap defaults to a bounded handful");
+        check(seat_fill_bytes_cap() == 256 * MiB, "the byte cap answers BYTES, the unit refill_parked() takes");
+        setenv("FNX_L2_BANK_SEAT_FILL_ROWS", "1000", 1);
+        check(seat_fill_rows_cap() == 64, "and the rows cap stays clamped to 64");
+        unsetenv("FNX_L2_BANK_SEAT_FILL_ROWS");
+        setenv("FNX_L2_BANK_SEAT_FILL_MIB", "-5", 1);
+        check(seat_fill_bytes_cap() == 0, "a negative byte cap is 0, which switches the fill off rather than inverting it");
+        unsetenv("FNX_L2_BANK_SEAT_FILL_MIB");
+
+        // the door: a lease is exactly when demote() and promote() own the bank table, so nothing may land a row.
+        setenv("FNX_L2_SEAT_FILL", "1", 1);
+        check(seat_fill_may_run(true, false), "a banked arena with no lease: the fill may run");
+        check(!seat_fill_may_run(true, true), "inside a lease: refused, so no seat moves under a hand-back");
+        check(!seat_fill_may_run(false, false), "no banked arena (FNX_L2_BANK_MIB=0): refused");
+        unsetenv("FNX_L2_SEAT_FILL");
+        check(!seat_fill_may_run(true, false), "classic with the knob unset: the door stays shut");
+
+        // the arena a banked tier takes: rounded DOWN, so FNX_L2_BANK_MIB can never take a byte of the reservation
+        // the two-tier contract (src/l2_defer.hpp) promised the growth loop's 1,536 MiB floor.
+        const long long bank_sizes[] = {64, 128, 256};
+        for (long long bm : bank_sizes) {
+            const size_t bank = (size_t) bm * MiB;
+            for (size_t gib = 2; gib <= 12; ++gib) {
+                const size_t ask = gib * 1024 * MiB;
+                const size_t logical = bank_logical_bytes(ask, bm);
+                check(logical != 0 && logical <= ask,
+                      "a banked arena is never BIGGER than the budget it was handed (bank " + std::to_string(bm) +
+                          " MiB, ask " + std::to_string(gib) + " GiB)");
+                check(logical % bank == 0, "and it is a whole number of banks, end to end");
+                const std::vector<Bank> bs = make_banks(logical, bank);
+                check(!bs.empty() && bs.back().off + bs.back().bytes == logical,
+                      "make_banks() tiles exactly what the card maps, with no byte left over");
+            }
+            // an ask too small for the arena's own floor stays a single allocation: the knob switches nothing off
+            check(bank_logical_bytes(1024 * MiB, bm) == 0,
+                  "a 1 GiB ask is fewer banks of " + std::to_string(bm) + " MiB than an arena has to be: 0, so plain");
+        }
+        check(bank_logical_bytes(9 * 1024 * MiB + 100 * MiB, 128) == 9 * 1024 * MiB,
+              "9 GiB + 100 MiB at 128 MiB banks keeps 9 GiB: the odd 100 MiB is what the card keeps free");
+        check(bank_logical_bytes(6 * 1024 * MiB, 0) == 6 * 1024 * MiB,
+              "FNX_L2_BANK_MIB off is the same arena every build before banks had");
+    }
+
+    // ---- 5. Phase O1 (2): plan_seat_fill(), the rows that land in arena bytes that own nobody.
+    //
+    // 4 x 64 MiB banks, every one mapped. Two claims: a seated row at [0, 8 MiB) and a row THIS lease PARKED at
+    // [128 MiB, 138 MiB) -- the parked span stays reserved for refill_parked(), which knows its old offsets.
+    //
+    //   seat A   8..64 MiB    56 MiB   (bank 0's tail)
+    //   seat B  64..128 MiB   64 MiB   (a whole bank)
+    //   seat C 138..192 MiB   54 MiB   (bank 2's tail, behind the parked row)
+    //   seat D 192..256 MiB   64 MiB   (a whole bank)
+    //
+    // 16 experts a layer, 3 layers; layers 0 and 1 are 4 MiB rows, layer 2 is a 64 MiB row (a row that needs a whole
+    // bank), and entry 5 of layer 0 is parked. Heat names who is wanted: e40 100, e3 10, e2 5, e1 1, e4 0.
+    {
+        const std::vector<Bank> B4 = make_banks(256 * MiB, 64 * MiB);
+        check(B4.size() == 4, "4 banks of 64 MiB");
+        const std::vector<std::pair<size_t, size_t>> claims = {{0, 8 * MiB}, {128 * MiB, 10 * MiB}};
+        const std::vector<FreeSeat> seats = free_seats(B4, claims);
+        check(seats.size() == 4, "four seats: two bank tails, and the parked row's own span is not one of them");
+        check(seats.size() == 4 && seats[2].off == 138 * MiB && seats[2].bytes == 54 * MiB,
+              "the parked row's span is claimed, so its bank answers a 54 MiB seat");
+
+        constexpr long long nexp = 16;
+        const size_t nidx = 3 * (size_t) nexp;
+        std::vector<long long> at(nidx, -1);
+        at[9] = 8 * MiB;   // already seated: never a candidate, and never moved
+        std::vector<char> parked(nidx, 0);
+        parked[5] = 1;
+        const std::vector<size_t> width = {4 * MiB, 4 * MiB, 64 * MiB};
+        std::vector<unsigned long long> heat(nidx, 0);
+        heat[40] = 100;   // layer 2: needs a whole bank
+        heat[3] = 10;
+        heat[2] = 5;
+        heat[1] = 1;
+
+        std::vector<SeatFill> plan;
+        const size_t got = plan_seat_fill(B4, claims, at.data(), nidx, parked, width, nexp, heat.data(), 4, 1024 * (long long) MiB,
+                                          &plan);
+        check(got == 4 && plan.size() == 4, "four rows land, hottest first");
+        check(plan.size() == 4 && plan[0].i == 40 && plan[0].off == 64 * MiB,
+              "the 64 MiB row takes the SMALLEST seat it fits (a whole bank, the lower of the two)");
+        check(plan.size() == 4 && plan[1].i == 3 && plan[1].off == 138 * MiB, "then e3 (heat 10), into the 54 MiB seat");
+        check(plan.size() == 4 && plan[2].i == 2 && plan[2].off == 142 * MiB, "then e2, right behind it");
+        check(plan.size() == 4 && plan[3].i == 1 && plan[3].off == 146 * MiB, "then e1");
+        for (const SeatFill& f : plan) check(at[f.i] < 0, "a plan never names a row that is already seated");
+        check(plan.size() == 4 && parked[plan[0].i] == 0, "and never a row this lease parked");
+        // nothing overlaps: not another landed row, not a claim, not the parked span
+        for (size_t a = 0; a < plan.size(); ++a)
+            for (size_t b = a + 1; b < plan.size(); ++b) {
+                const size_t a_end = plan[a].off + plan[a].need, b_end = plan[b].off + plan[b].need;
+                check(!(plan[a].off < b_end && plan[b].off < a_end),
+                      "two landed rows never share a byte (" + std::to_string(plan[a].i) + " and " +
+                          std::to_string(plan[b].i) + ")");
+            }
+        for (const std::pair<size_t, size_t>& q : claims)
+            for (const SeatFill& f : plan) {
+                const size_t f_end = f.off + f.need;
+                check(!(q.first < f_end && f.off < q.first + q.second), "and never a byte somebody already owns");
+            }
+
+        // the caps are caps
+        std::vector<SeatFill> one;
+        check(plan_seat_fill(B4, claims, at.data(), nidx, parked, width, nexp, heat.data(), 1, 1024 * (long long) MiB, &one) == 1 &&
+                  one.size() == 1 && one[0].i == 40,
+              "FNX_L2_BANK_SEAT_FILL_ROWS=1 lands exactly one row, the hottest");
+        std::vector<SeatFill> none;
+        check(plan_seat_fill(B4, claims, at.data(), nidx, parked, width, nexp, heat.data(), 4, 2 * (long long) MiB, &none) == 0,
+              "a byte cap narrower than one row lands NOTHING: the cap is not a 'one row anyway'");
+        check(plan_seat_fill(B4, claims, at.data(), nidx, parked, width, nexp, heat.data(), 0, 1024 * (long long) MiB, &none) == 0,
+              "0 rows is 0 rows");
+
+        // a row the model cannot measure is never seated on a guess; a named heat of 0 means "not wanted"
+        const std::vector<size_t> no_layer2 = {4 * MiB, 4 * MiB, 0};
+        std::vector<SeatFill> skip;
+        check(plan_seat_fill(B4, claims, at.data(), nidx, parked, width.size() == 3 ? no_layer2 : width, nexp, heat.data(), 4,
+                             1024 * (long long) MiB,
+                             &skip) == 3 &&
+                  skip.size() == 3 && skip[0].i == 3 && skip[1].i == 2 && skip[2].i == 1,
+              "an unmeasurable layer's row is skipped, and the rest still fill in heat order");
+        bool any_e4 = false;
+        for (const SeatFill& f : plan)
+            if (f.i == 4) any_e4 = true;
+        check(!any_e4, "a row the ranking puts at 0 (a first-tier slot answers it) is never landed");
+
+        // the seat 0 edge: with no claim recorded, free_seats() answers "no seats" although every bank is one
+        const std::vector<std::pair<size_t, size_t>> empty_claims;
+        check(free_seats(B4, empty_claims).empty(), "free_seats() with no claims names no seat (its own contract)");
+        const std::vector<FreeSeat> all = seat_census(B4, empty_claims);
+        check(all.size() == 4, "seat_census() closes that edge: every mapped bank IS one seat");
+        check(all.size() == 4 && all[0].bytes == 64 * MiB, "and it is the bank's whole width, from its own offset");
+
+        // a seat inside a bank the card took back is not a seat at all
+        std::vector<Bank> down = B4;
+        down[1].resident = false;
+        const std::vector<FreeSeat> few = seat_census(down, empty_claims);
+        check(few.size() == 3, "a handed-back bank offers no seat, so a copy never lands in memory the card holds");
+        std::vector<SeatFill> in_down;
+        check(plan_seat_fill(down, claims, at.data(), nidx, parked, width, nexp, heat.data(), 4, 1024 * (long long) MiB,
+                             &in_down) == 4,
+              "the fill goes on with three banks, it does not stop because one is out");
+        check(in_down.size() == 4 && in_down[0].i == 40 && in_down[0].off == 192 * MiB,
+              "the 64 MiB row takes the whole bank the card still holds (192 MiB), never the unmapped one at 64 MiB");
+
+        // guards: the planner answers 0 on nothing to plan, and never writes through a null out
+        check(plan_seat_fill(B4, claims, nullptr, nidx, parked, width, nexp, heat.data(), 4, 1024 * (long long) MiB, &none) == 0,
+              "no at[] table, no plan");
+        check(plan_seat_fill(B4, claims, at.data(), 0, parked, width, nexp, heat.data(), 4, 1024 * (long long) MiB, &none) == 0,
+              "no entries, no plan");
+
+        // and it CONVERGES: 8 MiB rows into the 238 MiB the four seats hold, 4 rows a round (a fill's cap), entry order
+        // (no statistics yet -- the arena's own coldness order, the answer a fresh boot gets). 56/8 + 64/8 + 54/8 +
+        // 64/8 = 29 rows: the seats close by themselves, in rounds, with nothing evicted and nothing re-read.
+        const std::vector<size_t> wide = {8 * MiB, 8 * MiB, 8 * MiB};
+        std::vector<long long> live_at = at;
+        std::vector<std::pair<size_t, size_t>> live_claims = claims;
+        int rounds = 0;
+        size_t landed = 0;
+        bool once_each = true, disjoint = true;
+        while (rounds++ < 64) {
+            std::vector<SeatFill> p;
+            const size_t n = plan_seat_fill(B4, live_claims, live_at.data(), nidx, parked, wide, nexp, nullptr, 4,
+                                            1024 * (long long) MiB, &p);
+            if (!n) break;
+            for (const SeatFill& f : p) {
+                if (live_at[f.i] >= 0) once_each = false;   // a row already seated must never be landed a second time
+                for (const std::pair<size_t, size_t>& q : live_claims)
+                    if (q.first < f.off + f.need && f.off < q.first + q.second) disjoint = false;
+                live_at[f.i] = (long long) f.off;
+                live_claims.push_back({f.off, f.need});
+            }
+            landed += n;
+        }
+        check(landed == 29, "29 rows land and no more: exactly what the four seats hold at 8 MiB a row (got " +
+                                std::to_string(landed) + " in " + std::to_string(rounds - 1) + " rounds)");
+        check(rounds > 2, "the fill walks its cap a round at a time, so one boundary never stops the LLM for a gigabyte");
+        check(once_each, "no entry is ever seated twice");
+        check(disjoint, "and no two rows ever share a byte of the arena");
+        check(live_at[9] == 8 * MiB, "not one seated row was moved to make room: a seat fill only ever GAINS residents");
+        check(live_at[5] == -1, "and the row this lease parked keeps its own seat for refill_parked(), fill or no fill");
+        std::vector<SeatFill> after;
+        check(plan_seat_fill(B4, live_claims, live_at.data(), nidx, parked, wide, nexp, nullptr, 8, 1024 * (long long) MiB,
+                             &after) == 0,
+              "the seats are gone, so the next boundary answers 0 and the tier goes back to its ordinary 1-for-1 swap");
     }
 
     std::printf("l2_bank_pick_test: %s (%d failures)\n", fails ? "FAILED" : "ok", fails);
