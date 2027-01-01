@@ -31,6 +31,7 @@ Production's 8010 is never touched: `CUDA_VISIBLE_DEVICES=""`, no card, no engin
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -174,7 +175,7 @@ class ThreeLayerContractTestCase(unittest.TestCase):
         return resolved, got.stdout
 
     # ---- layer 3 ---------------------------------------------------------------------------------------------
-    def engine(self, resolved, inject=True, drop=()):
+    def engine(self, resolved, inject=True, drop=(), extra_sim=None, base=None):
         """Hand the launcher's answer to the engine's own parsers.
 
         An EMPTY PLANEVT value is the launcher saying "nobody named this knob", and fnx::env_* treats an empty
@@ -186,6 +187,13 @@ class ThreeLayerContractTestCase(unittest.TestCase):
         for key in list(env):
             if key.startswith("S8Z_"):
                 env.pop(key)
+        # `base` is layer 1's own `env NAME=VALUE` list. The launcher hands everything it was given straight to the
+        # engine and dumps PLANEVT only for the names it resolves itself, so a pass-through knob -- FNX_L2_*,
+        # FNX_ZB_PF_SEED, FNX_L3_DROP_PROMOTED -- is in the plan and NOT in PLANEVT. Dropping it here would grade a
+        # boot the boot is not.
+        for one in base or ():
+            name, _, value = one.partition("=")
+            env[name] = value
         for name, value in resolved.items():
             if name == "LAUNCHER_CPU_PCT" or name in drop or value == "":
                 env.pop(name, None)
@@ -198,6 +206,8 @@ class ThreeLayerContractTestCase(unittest.TestCase):
         else:
             for name in SIM_SNAPSHOT:
                 env.pop(name, None)
+        if extra_sim:
+            env.update({one: str(val) for one, val in extra_sim.items() if str(val) != ""})
         got = routes.run([self.sim, "--check-env"], env=env, timeout=300)
         self.assertEqual(got.returncode, 0, "layer 3 failed: %s\n%s" % (got.stdout, got.stderr))
         lines = [one for one in got.stdout.splitlines() if one.startswith("S8ZENV ")]
@@ -209,14 +219,23 @@ class ThreeLayerContractTestCase(unittest.TestCase):
         answer["_plan"] = [one for one in got.stdout.splitlines() if one.startswith("S8ZPLAN ")]
         return answer
 
-    def chain(self, **extra):
-        """The three layers in one call, exactly as a boot walks them."""
+    def chain(self, launcher_path=None, sim=None, **extra):
+        """The three layers in one call, exactly as a boot walks them.
+
+        `launcher_path` swaps layer 2 for a copy.  Step 8z M3's launcher change was drafted in
+        `logs/tmp/s8z_gen_m3_launcher/run_strata_tp.sh` (the patch is `logs/tmp/s8z_gen_m3_launcher.patch`) and is now
+        APPLIED to `out/run_strata_tp.sh` itself -- the file production's classic boot also reads, which is why it is
+        git-untracked and backed up (`logs/tmp/run_strata_tp.sh.bak_pre_m3`).  Passing a copy still works for an A/B.
+        `sim` adds engine-side fixtures (a CPU count, a card size, a look's picks) that layer 3 injects as
+        /proc-shaped facts.
+        """
         out = self.ctl("start", "zeroboot-grow", "--no-loop", "--dry-run", extra=extra)
         plan = launch_plan(out, "run_strata_tp.sh")
         self.assertTrue(plan, "no grow launcher plan:\n%s" % out)
         pairs, unsets, launcher, args = split_plan(plan)
-        resolved, launcher_out = self.launcher(pairs, launcher, args)
-        return out, pairs, launcher_out, resolved, self.engine(resolved)
+        resolved, launcher_out = self.launcher(pairs, launcher_path or launcher, args)
+        answer = self.engine(resolved, extra_sim=sim, base=pairs)
+        return out, pairs, launcher_out, resolved, answer
 
     # ---- the cases ------------------------------------------------------------------------------------------
     def test_all_auto_reaches_the_engine_as_a_box_that_can_seat_its_rows(self):
@@ -237,8 +256,15 @@ class ThreeLayerContractTestCase(unittest.TestCase):
         self.assertEqual(answer["cut_host"], "1", "the host cut road is the answer to Bug B; it has to be ON")
         self.assertEqual(answer["pool_too_small"], "0")
         self.assertEqual(answer["pool_no_pool"], "0")
-        self.assertGreaterEqual(int(answer["l3_total_mib"]), 10000,
+        # 8 GiB, not 10: Step 8z M3 column 3 rebands the pool on purpose. The v3 A/B's Case 1 arm took a 14.4 GiB
+        # bound and ended at pgscan_direct 10,795,638 / workingset_refault_file 20,003,035 / VmSwap 8.81 GiB with
+        # ring_ffn 7.34-21.85 ms, while the 12.0 GiB arm settled at ring_ffn 1.08 ms
+        # (logs/tmp/s8z_gen_m1m2_live_ab_v3.txt). fnx::mem::plan() now keeps kPlanCacheKeepGiB for the page cache,
+        # which answers 9.5 GiB total on this box -- still three orders of magnitude away from Bug A's 13.
+        self.assertGreaterEqual(int(answer["l3_total_mib"]), 8000,
                                 "Bug A answered 13 MiB for the whole pool set: %s" % answer)
+        self.assertLessEqual(int(answer["l3_total_mib"]), 11000,
+                             "the pool took more than its calibration band: %s" % answer)
         self.assertNotEqual(int(answer["l3_total_mib"]), 13)
         self.assertEqual(int(answer["l3_total_mib"]), int(answer["l3_per_card_mib"]) * NCARD)
         self.assertEqual(int(answer["pools"]), NL * NCARD, "one bound per layer per card")
@@ -296,7 +322,9 @@ class ThreeLayerContractTestCase(unittest.TestCase):
         for name in ("FNX_ZERO_BOOT", "FNX_L3_CAP_MIB", "FNX_L2_PF_MIN_ROWS", "FNX_ZB_PF_CUT_HOST",
                      "FNX_ZB_FILL_SCRATCH", "FNX_ZB_FILL_SCRATCH_MIB", "FNX_ZB_DRAIN_FLOOR_MIB",
                      "FNX_MLOCK_ORDER", "FNX_MLOCK_TOK_MIN_MIB", "STRATA_TP_MLOCK_MAX_GIB",
-                     "STRATA_TP_MEM_SWAP_MAX", "STRATA_TP_CPU_PCT", "STRATA_TP_MEM_CAP_GIB", "FNX_CPU_PCT"):
+                     "STRATA_TP_MEM_SWAP_MAX", "STRATA_TP_CPU_PCT", "STRATA_TP_MEM_CAP_GIB", "FNX_CPU_PCT",
+                     "FNX_ZB_PF_SEED", "FNX_L3_DROP_PROMOTED", "FNX_L2_DYN_SHAPE", "FNX_L2_DYN_MIN_GAIN_PT",
+                     "FNX_L2_DYN_SHAPE_REF_TOKENS", "FNX_L2_RESERVE_GIB", "FNX_L2_EXTERNAL_RESERVE_GIB"):
             self.assertIn(name, unsets, "%s is not stripped for classic:\n%s" % (name, plan))
             self.assertNotIn("%s=" % name, plan, "%s is still being set for classic" % name)
         # the launcher resolved these names; the classic strip list must cover every one of them that is a knob
@@ -308,6 +336,149 @@ class ThreeLayerContractTestCase(unittest.TestCase):
         self.assertEqual(answer["zero_boot"], "0")
         self.assertEqual(answer["gate_mode"], "off", "a classic boot must not carry the short-pass gate")
         self.assertEqual(answer["fill_scratch"], "0", "the fill scratch is a zero-boot road only")
+        # review 3: FNX_L2_DYN_SHAPE's default IS the boot, so a stripped environment must reach the engine as OFF --
+        # a classic re-lay keeps the full ask and never stands down (l2_dyn_shape.hpp::shape_on).
+        self.assertEqual(answer["dyn_shape"], "0",
+                         "a stripped environment left the re-lay shape ON for classic: %s" % answer)
+        self.assertEqual(int(answer["dyn_pairs"]), int(answer["dyn_named_pairs"]),
+                         "classic must trade the whole named ask at any picks count: %s" % answer)
+        # review 4: and classic's unset FNX_L2_RESERVE_GIB is kept as the 2.0 it always was, formula untouched
+        self.assertEqual(answer["l2_reserve_state"], "classic-keeps-number",
+                         "classic was handed a reservation rule instead of its number: %s" % answer)
+        self.assertAlmostEqual(float(answer["l2_named_reserve_gib"]), 2.0, places=3,
+                               msg="classic's unset reserve is no longer 2.0 GiB: %s" % answer)
+        self.assertAlmostEqual(float(answer["l2_reserve_gib"]), 2.0, places=3,
+                               msg="classic keeps 2.0 GiB whatever the external floor says: %s" % answer)
+
+
+    # ---- Step 8z M3: the four figures the v3 A/B left on the table, checked across the hand-offs -----------------
+    # Layer 2 is the launcher that would actually boot this box.  M3's auto-CPU_PCT rule is in out/run_strata_tp.sh
+    # since the confirmation turn, so the real file is the subject; S8Z_M3_LAUNCHER overrides it (that is how the
+    # review round ran against logs/tmp/s8z_gen_m3_launcher/run_strata_tp.sh before the patch was applied), and the
+    # draft copy stays as the last candidate so the review evidence can still be reproduced on a box whose launcher
+    # has not been touched.
+    M3_LAUNCHER_CANDIDATES = (os.environ.get("S8Z_M3_LAUNCHER", ""),
+                              os.path.join(WORK, "run_strata_tp.sh"),
+                              os.path.join(os.path.dirname(WORK), "logs", "tmp", "s8z_gen_m3_launcher",
+                                           "run_strata_tp.sh"))
+
+    def m3_launcher(self):
+        """The launcher to walk layer 2 through: the override, else out/run_strata_tp.sh, else the draft copy."""
+        for one in self.M3_LAUNCHER_CANDIDATES:
+            if one and os.path.exists(one):
+                return one
+        raise unittest.SkipTest("no launcher to test: neither out/run_strata_tp.sh nor the draft copy exists")
+
+    def test_the_cpu_share_the_launcher_picks_is_the_share_the_engine_would_pick(self):
+        """Layer 2's awk and layer 3's fnx::mem::plan_cpu_share have to answer the SAME percentage.
+
+        Column 3's `CPU_PCT=auto` is one rule written twice on purpose -- once where the cgroup is set (the launcher)
+        and once where the engine reasons about its own box -- and a v3 measured it wrong: 87 % of the CPUs ran
+        `ring_ffn 7.34-21.85 ms` while 75 % ran 1.08 ms (logs/tmp/s8z_gen_m1m2_live_ab_v3.txt's decprof lines).
+        The launcher names the CPU count it used, so the desk hands that count to the engine and compares percentages
+        -- no arithmetic is repeated here.
+        """
+        launcher = self.m3_launcher()
+        out, pairs, launcher_out, resolved, answer = self.chain(
+            launcher_path=launcher, sim={"S8Z_SIM_LOGICAL_CPUS": ""})
+        planned = dict(one.split("=", 1) for one in pairs)
+        self.assertEqual(planned.get("STRATA_TP_CPU_PCT"), "auto", "layer 1 no longer asks the box for its share")
+        got = resolved.get("LAUNCHER_CPU_PCT", "")
+        self.assertTrue(got.isdigit(), "layer 2 did not resolve CPU_PCT:\n%s" % launcher_out[:4000])
+        said = [one for one in launcher_out.splitlines() if one.startswith("[auto] CPU_PCT=")]
+        self.assertEqual(len(said), 1, "layer 2 must say the arithmetic it used:\n%s" % launcher_out[:4000])
+        # "[auto] CPU_PCT=75: 32 allowed CPUs minus ..." -- the count the launcher measured, read back, not assumed
+        m = re.search(r"\[auto\] CPU_PCT=(\d+):\s*(\d+) allowed CPUs", launcher_out)
+        self.assertTrue(m, "layer 2's line does not name the CPU count it used: %r" % said[:1])
+        launch_pct, launch_cpus = int(m.group(1)), int(m.group(2))
+        self.assertEqual(launch_pct, int(got), "layer 2's own answer and its line disagree")
+        again = self.engine(resolved, extra_sim={"S8Z_SIM_LOGICAL_CPUS": launch_cpus})
+        self.assertEqual(int(again["auto_cpu_logical"]), launch_cpus, "layer 3 did not read the injected box")
+        self.assertEqual(int(again["auto_cpu_pct"]), launch_pct,
+                         "the awk in layer 2 answered %d%% and fnx::mem::plan_cpu_pct answered %s%% for the same %d"
+                         " CPUs" % (launch_pct, again["auto_cpu_pct"], launch_cpus))
+        self.assertGreaterEqual(int(again["auto_cpu_workers"]), 1,
+                                "the share has to leave the engine's workers at least one CPU")
+        self.assertLessEqual(int(again["auto_cpu_pct"]), 80,
+                             "the over-dense band this calibration exists to avoid is above 80 % (v3 ran 87 %)")
+
+    def test_the_growth_loops_free_floor_arrives_as_the_tiers_reservation(self):
+        """`--free-mib-floor 1536` and the engine's reservation must be ONE number by the time CUDA is asked.
+
+        Column 4's single source of truth: layer 1 converts the loop's MiB floor into
+        FNX_L2_EXTERNAL_RESERVE_GIB, layer 2 passes it through, and layer 3's fnx::l2res -- with
+        FNX_L2_RESERVE_GIB=auto, grow's default and the WORD for "nobody named a number" (review 4: a 0 is an
+        operator's own number, not a spelling of auto) -- answers the GiB the tier leaves free on a card of the size
+        the desk names.  On a 12 GiB card with the loop holding 1.5 GiB, the answer is 1.5, not the 2.0 GiB
+        l2_pf.cu used to hardcode over the operator's knob.
+        """
+        out, pairs, launcher_out, resolved, answer = self.chain(sim={"S8Z_SIM_GPU_TOTAL_GIB": "12"})
+        planned = dict(one.split("=", 1) for one in pairs)
+        self.assertEqual(planned.get("FNX_L2_EXTERNAL_RESERVE_GIB"), "1.500",
+                         "layer 1 did not derive the reservation floor from GROW_FREE_MIB_FLOOR")
+        self.assertEqual(planned.get("FNX_L2_RESERVE_GIB"), "auto",
+                         "grow still names a number the formula should weigh (the word is auto, not 0)")
+        # layer 2 resolves only its own names (run_strata_tp.sh:1083's PLANEVT list), and passes everything else
+        # straight through to the engine -- so the check here is "it neither dropped it nor rewrote it", and the
+        # proof it arrived is layer 3's own answer below.
+        self.assertIn("FNX_L2_EXTERNAL_RESERVE_GIB=1.500", pairs, "layer 1 never put the floor in the environment")
+        self.assertIn(resolved.get("FNX_L2_EXTERNAL_RESERVE_GIB", "1.500"), ("1.500",),
+                      "layer 2 rewrote a knob it does not resolve")
+        self.assertAlmostEqual(float(answer["l2_external_reserve_gib"]), 1.5, places=3)
+        # the engine's own reader: kNoNumber (-1) plus l2_reserve_state=auto, which is what makes "0" mean 0 again
+        self.assertEqual(answer["l2_reserve_state"], "auto", "layer 3 did not read the word as auto: %s" % answer)
+        self.assertAlmostEqual(float(answer["l2_named_reserve_gib"]), -1.0, places=3,
+                               msg="an auto boot must reach fnx::l2res with no number: %s" % answer)
+        self.assertAlmostEqual(float(answer["l2_reserve_gib"]), 1.5, places=3,
+                               msg="the tier kept %s GiB on a 12 GiB card while the loop asks for 1.5: %s"
+                                   % (answer["l2_reserve_gib"], answer))
+        self.assertEqual(answer["l2_reserve_over_ceiling"], "0", "1.5 GiB of a 12 GiB card is inside the ceiling")
+        # and the ceiling says no out loud when somebody asks a 12 GiB card for more than a quarter of it
+        tight = self.engine(resolved, extra_sim={"S8Z_SIM_GPU_TOTAL_GIB": "8", "FNX_L2_EXTERNAL_RESERVE_GIB": "6.0"},
+                          base=pairs)
+        self.assertEqual(tight["l2_reserve_over_ceiling"], "1", "an over-ceiling floor must be reported, not swallowed")
+        self.assertLessEqual(float(tight["l2_reserve_gib"]), 2.0, "the ceiling is 25 % of the card")
+
+    def test_a_short_look_arrives_shaped_and_a_long_look_arrives_untouched(self):
+        """The re-lay's shape is decided by the engine at the far end, not by a number typed in a script.
+
+        FNX_L2_DYN_SHAPE=1 with FNX_L2_DYN_N=256 (l2_offload.hpp:77 reads it), and the ratio's BASIS is the model's
+        own reference turn -- FNX_L2_DYN_SHAPE_REF_TOKENS x TOPK x NL (l2_dyn_shape.hpp), 2,048 x 10 x 48 = 983,040
+        picks on this build.  The old draft divided by the 16,384-pick FNX_L2_DYN_MIN_PICKS floor, which every turn
+        above 35 tokens had already passed, so the shape was dead on the box; the numbers below are the v3 run's own
+        windows at their real scale (33,600 / 221,000 / 8,451,000 picks), not a 690-pick fixture.
+        """
+        out, pairs, launcher_out, resolved, long_look = self.chain(
+            sim={"S8Z_SIM_DYN_PICKS": "8451000"}, L2_DYN_N="256")
+        self.assertIn("FNX_L2_DYN_SHAPE=1", pairs, "grow does not stand the guard up")
+        self.assertIn("FNX_L2_DYN_N=256", pairs, "layer 1 lost the named pairs")
+        self.assertEqual(int(long_look["dyn_named_pairs"]), 256, "layer 2 lost the named pairs")
+        self.assertEqual(int(long_look["dyn_floor_picks"]), 16384, "the floor is the engine's own default")
+        self.assertEqual(int(long_look["dyn_ref_tokens"]), 2048, "the reference turn is the engine's own default")
+        self.assertEqual(int(long_look["dyn_ref_picks"]), 983040,
+                         "layer 3's basis is not ref_tokens x TOPK x NL for this build: %s" % long_look)
+        self.assertEqual(int(long_look["dyn_pairs"]), 256,
+                         "long-A-cold's 8,451,000 picks is full evidence and must move exactly what it moved before")
+        # short-warm: the window the v3 run traded 249 pairs in (221,000 picks) now stays inside a quarter of the ask
+        warm = self.engine(resolved, extra_sim={"S8Z_SIM_DYN_PICKS": "221000"}, base=pairs)
+        self.assertLessEqual(int(warm["dyn_pairs"]), 64,
+                             "the 221,000-pick short-warm window must ask at most DYN_N/4 = 64 pairs, it asked %s"
+                             % warm["dyn_pairs"])
+        self.assertGreaterEqual(int(warm["dyn_pairs"]), 1, "and it never asks for nothing")
+        probe = self.engine(resolved, extra_sim={"S8Z_SIM_DYN_PICKS": "33600"}, base=pairs)
+        self.assertLessEqual(int(probe["dyn_pairs"]), 32,
+                             "a 70-token probe (33,600 picks) must stay in the low band, it asked %s\n%s"
+                             % (probe["dyn_pairs"], probe))
+        self.assertGreaterEqual(int(probe["dyn_pairs"]), 1, "and it never asks for nothing")
+        # the basis is a model property the operator can restate: doubling the reference halves the ask
+        longer = self.engine(resolved, extra_sim={"S8Z_SIM_DYN_PICKS": "33600",
+                                                  "FNX_L2_DYN_SHAPE_REF_TOKENS": "4096"}, base=pairs)
+        self.assertEqual(int(longer["dyn_ref_picks"]), 1966080,
+                         "layer 2 or 3 lost the declared reference turn: %s" % longer)
+        self.assertLessEqual(int(longer["dyn_pairs"]), int(probe["dyn_pairs"]),
+                             "a longer reference turn must not make the same probe look MORE evidenced")
+        off = self.engine(resolved, extra_sim={"S8Z_SIM_DYN_PICKS": "33600", "FNX_L2_DYN_SHAPE": "0"}, base=pairs)
+        self.assertEqual(int(off["dyn_pairs"]), 256, "FNX_L2_DYN_SHAPE=0 must be the pre-M3 build, byte for byte")
 
 
 if __name__ == "__main__":

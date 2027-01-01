@@ -491,6 +491,13 @@ struct Plan {
 
 inline double plan_clamp(double x, double lo, double hi) { return x < lo ? lo : (x > hi ? hi : x); }
 
+// The page-cache reservation the pool may not grow through, in GiB. Not a machine constant: it is the middle of the
+// one A/B that measured both sides of it on this box -- the starved arm left 6.0 GiB of cache and refaulted 20.0 M
+// file pages, the healthy arm left 12.8 and refaulted 14.0 M (the plan lines and vmstat counters cited above). A
+// reservation between them keeps the 5070's 55 GiB-class tier and the model's own reads alive at the same time, and
+// it is the number an operator overrides with FNX_L3_CAP_MIB (a named bound never grows, and never shrinks).
+constexpr double kPlanCacheKeepGiB = 10.5;
+
 // The plan, in one pass, from three snapshots and nothing else:
 //   cap_eff = min(cgroup memory.max when there is one, the operator's ceiling)
 //   hard    = min(MemTotal, cap_eff)
@@ -511,8 +518,14 @@ inline double plan_clamp(double x, double lo, double hi) { return x < lo ? lo : 
 //                                                                        decprof), a cold row costs milliseconds in
 //                                                                        wait_l3 at the very worst
 //   need    = mlock + l3 + anon, and refused iff strict and need > room
-//   left    = room - need; when the plan leaves more than 8 GiB idle the pool takes half of it, once, up to the
-//             same min(24, 0.30 * hard) bound - and only when the operator did not name the number themselves
+//   left    = room - need. When the plan leaves room idle the pool may take it, but only down to a PAGE-CACHE
+//             RESERVATION (kPlanCacheKeepGiB below), never into it -- and only when the operator did not name the
+//             number themselves. The 2027-01-01 grow A/B priced the difference: the arm that planned
+//             `l3 14.4 total ... left 6.0` finished with pgscan_direct 10,795,638 / pgmajfault 558,828 /
+//             workingset_refault_file 20,003,035, while the arm that planned `l3 12.0 ... left 12.8` finished at
+//             8,152,991 / 363,929 / 13,996,355 (logs/tmp/s8z_gen_m1m2_live_ab_v3.txt:99/:89-92 and :253/:242-244).
+//             A cold pool byte is worth one page-locked frame; a page-cache byte is what every prefill cut, every
+//             warm expert row and the model's own mmap are read out of, and the kernel takes those back first.
 inline Plan plan(const MemSnap& mem, const ModelSnap& mdl, const PlanEnv& env) {
     Plan p;
     p.ncard = mdl.ncard > 0 ? mdl.ncard : 1;
@@ -545,10 +558,13 @@ inline Plan plan(const MemSnap& mem, const ModelSnap& mdl, const PlanEnv& env) {
     // an idle 8 GiB buys nothing but a deeper pool, and the pool is the one number that grows without costing boot
     // time, because a row is mapped when it is asked for rather than when the bound was set
     const double left_before = p.room - (p.mlock + p.l3_total + p.anon);
-    if (p.l3_auto && left_before > 8.0) {
-        const double can = l3_bound - p.l3_total, half = left_before * 0.5;
-        if (can > 0.0) {
-            p.l3_total += half < can ? half : can;
+    if (p.l3_auto) {
+        // what the page cache can give up, and no more: the pool stops at the reservation rather than taking half of
+        // whatever happened to be idle, which is the rule that let the 2027-01-01 arm plan 14.4 GiB of locked pool on
+        // top of a 6.0 GiB cache and then spend the run refaulting the model it was reading.
+        const double can = l3_bound - p.l3_total, give = left_before - kPlanCacheKeepGiB;
+        if (can > 0.0 && give > 0.0) {
+            p.l3_total += give < can ? give : can;
             p.l3_grew = true;
         }
     }
@@ -837,6 +853,59 @@ inline const Plan& boot_plan(bool refresh = false) {
 }
 
 // The pools' bound in MiB per card as the plan decided it. 0 means the plan could not read the box, and a caller with
+// ------------------------------------------------------------------ the CPU share a box can give the workers
+//
+// FNX_CPU_THREADS and the cgroup's CPUQuota are both derived from one number: how many of this machine's logical
+// CPUs the engine's barrier workers may live on. Two reserves are known from measurements rather than guessed:
+//   * 2 CPUs for the OS, and one per card for the per-card manager thread (engine.cu:493; the reason rev.14 added
+//     +CARDS, with run/... CPU-throttling numbers behind it);
+//   * a further quarter-of-eighth (max(2, n/8)) for everything that is NOT a barrier worker: the file I/O the
+//     zero-boot cuts run through (l2_pf.cu's fan_out, prefill.cu's zb_warm_experts), the kernel's page-cache reclaim
+//     (pgscan_direct, 10.8 M in the starved arm above) and the server thread answering requests while the pass runs.
+//     A box with 32 threads gives up 4 of them, a 64-thread box 8, a 16-thread box 2; on THIS machine that lands on
+//     24 CPUs = 75 %, which is the arm that measured ring_ffn 1.08 ms and a warm wait_l3 of 3.02 ms against 7.34-
+//     21.85 ms at the 87 % the old formula answered (logs/tmp/s8z_gen_m1m2_live_ab_v3.txt's decprof lines).
+// Never under the 50 % that has run since rev.14, never over 95 %.
+struct CpuShare {
+    long long logical = 0;      // the CPUs this box actually allows (affinity / cgroup quota, whichever is smaller)
+    long long reserve = 0;      // OS 2 + one manager per card + the I/O / reclaim headroom
+    long long allowed = 0;      // logical - reserve
+    int pct = 50;               // the number CPU_PCT=auto answers
+    int workers = 1;            // FNX_CPU_THREADS the launcher derives from the quota (allowed - OS - managers)
+};
+
+inline CpuShare plan_cpu_share(long long logical_cpus, int ncard) {
+    CpuShare c;
+    c.logical = logical_cpus > 0 ? logical_cpus : 1;
+    const int cards = ncard > 0 ? ncard : 1;
+    long long headroom = c.logical / 8;
+    if (headroom < 2) headroom = 2;
+    c.reserve = 2 + cards + headroom;
+    c.allowed = c.logical - c.reserve > 0 ? c.logical - c.reserve : 1;
+    double pct = 100.0 * (double) c.allowed / (double) c.logical;
+    if (pct < 50.0) pct = 50.0;
+    if (pct > 95.0) pct = 95.0;
+    c.pct = (int) pct;
+    c.workers = c.allowed - 2 - cards > 0 ? (int) (c.allowed - 2 - cards) : 1;
+    return c;
+}
+
+inline int plan_cpu_pct(long long logical_cpus, int ncard) { return plan_cpu_share(logical_cpus, ncard).pct; }
+
+inline std::string plan_cpu_line(long long logical_cpus, int ncard) {
+    const CpuShare c = plan_cpu_share(logical_cpus, ncard);
+    // 512, not 256: every width of %lld is an open question to the compiler, and a line the boot prints must not be
+    // the one thing that truncates (gcc's -Wformat-truncation counts the worst case at 287 bytes).
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+                  "fnx: cpu: %d%% of %lld logical CPUs = %lld for the workers (reserve %lld = OS 2 + one manager per"
+                  " card (%d) + %lld for file I/O and page-cache reclaim; worker threads %d)  [CPU_PCT / STRATA_TP_CPU_PCT]",
+                  c.pct, c.logical, c.allowed, c.reserve, (ncard > 0 ? ncard : 1),
+                  (long long) (c.logical / 8 > 2 ? c.logical / 8 : 2),
+                  c.workers);
+    return std::string(buf);
+}
+
 // no number of its own then keeps the default it has always had.
 //
 // Plan::l3_per_card is GiB -- plan_line() prints it as "%.2f/card" in the same unit as the cap, the lock and the

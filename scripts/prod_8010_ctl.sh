@@ -126,7 +126,7 @@ LOOP_LOG="${LOOP_LOG:-$STATE_DIR/grow_loop.log}"
 TOOLS="$REPO/tools"
 PY="${STRATA_TP_PYTHON:-/run/media/utamaru/SSD-PUTU3C/strata_env/venv/bin/python3}"
 
-GROW_BIN_MD5="${GROW_BIN_MD5:-851946bd55599dfc41fe8256a2d81256}"  # logs/tmp/s8z_gen_m2bugfix_gateB.txt（Step 8z 汎用化 M2-bugfix の host 側だけ。SASS は 0 行差分）
+GROW_BIN_MD5="${GROW_BIN_MD5:-aef6d554f6533a42a8b5a048ae6236f4}"  # logs/tmp/s8z_gen_m3_gateB.txt（Step 8z 汎用化 M3 の host 側だけ。SASS は 0 行差分）
 GROW_SEATS="${GROW_SEATS:-24:370,40:449,27:311,44:402,3:78,15:494}" # logs/tmp/s8b18_loop/live/engine_online.log で実発火
 GROW_RANK="${GROW_RANK:-1}"
 # FNX_ZB_SWAP_FLOOR_MIB の C++ 既定は Step 2A-1 で「増分判定」になった（zero_boot.hpp:478-530 の parse_swap_gate:
@@ -164,6 +164,10 @@ GROW_KNOBS=(FNX_ZERO_BOOT FNX_ZERO_BOOT_HYDRATE FNX_ZERO_BOOT_HYDRATE_ROWS FNX_Z
             FNX_L4_CATALOG FNX_L4_CATALOG_RELOAD FNX_L4_CATALOG_RELOAD_ALLOW_LIST
             L8B2_OUT ZB128_L8_OUT ZB128_HDD ZB128_BANK_SPLIT ZB128_L7_ADOPT
             FNX_PF_TIMING FNX_PF_ROWS FNX_LOAD_TRACE FNX_L3_CHUNK_MIB FNX_PF_PASS FNX_L2_GIB
+            # 汎用化 M3（レビュー前ドラフト）: 4 本柱のうち l3_pool 両端・5070 reserve・L2 動的入替保護の名前。
+            # grow 専用なのでここへ載せる = switch classic と自動フォールバックの両方で必ず env -u される。
+            FNX_ZB_PF_SEED FNX_L3_DROP_PROMOTED FNX_L2_DYN_SHAPE FNX_L2_DYN_MIN_GAIN_PT
+            FNX_L2_DYN_SHAPE_REF_TOKENS FNX_L2_EXTERNAL_RESERVE_GIB FNX_L2_RESERVE_GIB
             STRATA_SOLVER_PYTHON CUDA_LAUNCH_BLOCKING)
 
 # classic へ渡さない物は GROW_KNOBS では足りない（2026-12-31 の Step 1 実測で、grow 起動の 11.5 s 失敗から自動
@@ -370,10 +374,22 @@ grow_fold_src() {
 # 実測ノブは 1 対 1 で名前を写すだけ（運用者名前 -> engine 名前）で、未設定ならエンジンの既定に触れない。
 # 数で無い値は C++ 側が黙って既定へ戻す（zero_boot.hpp:196-208 の env_int と同じ理屈）ので、typo が実測へ
 # 混ざらないようここで fail-closed に拒否する。bit は 0 / 1 のスイッチ専用（2 以上の値も拒否する）。
-bench_knob() {   # bench_knob <運用者名前> <engine 名前> <int|bit|num> [下限] [上限]
+bench_knob() {   # bench_knob <運用者名前> <engine 名前> <int|bit|num|numauto> [下限] [上限]
     local op="$1" eng="$2" mode="${3:-int}" lo="${4:-}" hi="${5:-}" raw bad
     raw="${!op-}"
     [ -n "$raw" ] || return 1
+    # numauto（レビュー 4）: 小数を許したまま `auto` を通す mode。FNX_L2_RESERVE_GIB は engine 側が env_num で読む
+    # 小数ノブなので、既存の autoword（整数しか通さない）へ載せると `1.5` という正当な宣言を 66 で弾く。
+    # `auto` は即通し、数値は下の num 検査（10 進・範囲）へそのまま落ちる。0 は「宣言なし」の意味には使わない
+    # （宣言なしは auto の一語。C++ 側 l2_reserve.hpp の三状態と同じ契約）。
+    if [ "$mode" = numauto ]; then
+        case "$raw" in
+            auto|AUTO) GROW_ENV+=("$eng=$raw")
+                       say "grow bench knob: $eng=$raw（$op で設定済み = 宣言なし、式がカードと床から決める）"
+                       return 0 ;;
+        esac
+        mode=num
+    fi
     if [ "$mode" = num ]; then
         # 小数ノブ（FNX_L2_GIB）。C++ 側は env_num で読めない値を例外にし、その例外がティアごと閉じる
         # （l2_offload.cu:2436-2452）ので、ここで 10 進の形だけ通す。符号なし = 正の量という意味。
@@ -612,6 +628,52 @@ grow_env() {   # 計画にも実起動にも同じ 1 本を使う（計画と実
     # 0 にすると device stage + 冷 pool 路（= FNX_ZB_PF_DIRECT 導入前そのままの道）への 1 秒撤退。
     # grow 既定では立てない（エンジン既定が既に 1）ので、明示されたときだけ 0/1 の fail-closed で通す。
     bench_knob ZB_PF_CUT_HOST FNX_ZB_PF_CUT_HOST bit || true
+    # ---------------------------------------------------------------- Step 8z 汎用化 M3（レビュー前ドラフト）
+    # FNX_ZB_PF_SEED（柱 2）: pass がもう読み終えた cold 行を、空き枠があるときだけ l3_pool へ植え付ける
+    # （l3_pool.hpp::seed_if_room。追い出しは絶対にしないので dropped は増えない）。汎用化 M2 の FillArena
+    # 分離で built 32,680 -> 7,142 / dropped 25,314 -> 0 は Achieve したが、そのせいで Decode 開始時の
+    # pool が 0 ready の空になった（v3 実測: 初回窓 wait_l3 17.06 ms・温窓 10.16 ms、
+    # logs/tmp/s8z_gen_m1m2_live_ab_v3.txt の decprof）。0 が 1 秒撤退（M2 のまま）。
+    if [ -z "${ZB_PF_SEED+x}" ]; then ZB_PF_SEED=1; defaulted+=(ZB_PF_SEED=1); fi
+    bench_knob ZB_PF_SEED FNX_ZB_PF_SEED bit || true
+    # FNX_L3_DROP_PROMOTED（柱 2 の逆側）: VRAM L1 や 5070 の resident へ昇格した行の host 複製を、pin 中席を
+    # 絶対に離さず枠だけ回収する（l3_pool.hpp::drop_if_unpinned -> drop_locked の Dekker 対で再検査）。
+    # 昇格行の pool 複製は「誰も頼めない行にlocked RAM を食わせる」状態なので、枠は次の cold 行へ返す。
+    if [ -z "${L3_DROP_PROMOTED+x}" ]; then L3_DROP_PROMOTED=1; defaulted+=(L3_DROP_PROMOTED=1); fi
+    bench_knob L3_DROP_PROMOTED FNX_L3_DROP_PROMOTED bit || true
+    # FNX_L2_DYN_SHAPE（柱 4）: 1 look の re-lay を「その look が実際に持つ証拠量」で絞る
+    # （l2_dyn_shape.hpp: pairs = DYN_N * min(1, picks / FNX_L2_DYN_MIN_PICKS)、cover 改善が
+    # FNX_L2_DYN_MIN_GAIN_PT（既定 0.5 pt）に届かない look は発車前に取りやめ）。v3 実測で 70 token の
+    # 短文プローブが 249 pairs を動かして直後の長文 Codex の L2 ヒットを 10.1% まで落とした
+    # （同ログ :132-:133 前後の l2: dyn: swap 行）。純長文（証拠 100%）では従来と同一、0 が撤退。
+    if [ -z "${L2_DYN_SHAPE+x}" ]; then L2_DYN_SHAPE=1; defaulted+=(L2_DYN_SHAPE=1); fi
+    bench_knob L2_DYN_SHAPE FNX_L2_DYN_SHAPE bit || true
+    bench_knob L2_DYN_MIN_GAIN_PT FNX_L2_DYN_MIN_GAIN_PT num 0 25 || true
+    # 証拠量の基準になる「長いターン」の行数（既定 2048）。picks は rows x TOPK x NL で数えられる
+    # （l2_offload.cu:3852-3856）ので、この 1 本の行数からモデルごとに自動スケールする。未宣言 = エンジン既定。
+    bench_knob L2_DYN_SHAPE_REF_TOKENS FNX_L2_DYN_SHAPE_REF_TOKENS int 1 4194304 || true
+    # 5070 の reserve（柱 4 の SSOT）。engine 側は l2_reserve.hpp の 1 本の式で決める:
+    #   reserve = clamp(max(1.0, 10% total, external, named), 0.5, 25% total)
+    # named = FNX_L2_RESERVE_GIB（運用者の宣言、縮小はされない）、external = FNX_L2_EXTERNAL_RESERVE_GIB。
+    # external は未指定なら GROW_FREE_MIB_FLOOR（オンライン成長ループ l8b2_idle_loop.py --free-mib-floor 1536）
+    # から 1 本化する。これまで l2_pf.cu:613 は 2.0 GiB をハードコードで上書きしていたので、運用者の
+    # FNX_L2_RESERVE_GIB は効いていなかった（v3 実測: 5070 空き 1,699 MiB が tier に届かなかった）。
+    # FNX_L2_RESERVE_GIB の grow 既定は auto（レビュー 4 の正式契約）。「誰も number を宣言していない」という意味を
+    # 0 に担わせないので、運用者が 0 と書いたときはそれ自体が宣言として通る（engine 側 l2_reserve.hpp::named_gib が
+    # auto / 未設定 / 数値の三状態を区別し、classic の未設定は従来の 2.0 のまま）。12 GiB の 5070 では
+    # max(1.0, 1.2, 1.5) = 1.5 GiB になり、成長ループの床 1,536 MiB とエンジン予約が同じ 1 本になる
+    # （従来は engine 既定 2.0 GiB が external より常に大きく、5070 の空き 1,699 MiB に tier が手を伸ばせなかった）。
+    # classic はこの節を通らないのでエンジン既定 2.0 のまま = 1 バイトも変わらない。
+    if [ -z "${L2_RESERVE_GIB+x}" ]; then L2_RESERVE_GIB=auto; defaulted+=(L2_RESERVE_GIB=auto); fi
+    bench_knob L2_RESERVE_GIB FNX_L2_RESERVE_GIB numauto 0 16 || true
+    bench_knob L2_EXTERNAL_RESERVE_GIB FNX_L2_EXTERNAL_RESERVE_GIB num 0 16 || true
+    if [ -z "${L2_EXTERNAL_RESERVE_GIB+x}" ] || [ -z "${L2_EXTERNAL_RESERVE_GIB}" ]; then
+        # 1,536 MiB -> 1.500 GiB（l2_reserve.hpp の gib_from_mib と同じ割り算）。成長ループの「空いていなければならない
+        # 床」と engine の「空けておく予約」が 2 個の別数であることが、予約が予約でなくなる原因だった。
+        _ext_res="$(awk -v m="${GROW_FREE_MIB_FLOOR:-0}" 'BEGIN { printf "%.3f", (m+0 > 0) ? m / 1024.0 : 0 }')"
+        GROW_ENV+=("FNX_L2_EXTERNAL_RESERVE_GIB=${_ext_res}")
+        defaulted+=("L2_EXTERNAL_RESERVE_GIB=${_ext_res}（GROW_FREE_MIB_FLOOR=${GROW_FREE_MIB_FLOOR} から）")
+    fi
     if [ ${#defaulted[@]} -gt 0 ]; then
         say "grow 既定（運用者の同名 env で上書き、明示的に空にすればエンジン既定へ戻る）: ${defaulted[*]}"
     fi

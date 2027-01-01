@@ -1,6 +1,8 @@
 // What M2a does with the spare card: budget its arena, fill it with the hottest experts host RAM holds, and prove the
 // copy (and the card's own code) before anything depends on it. l2_offload.hpp says why the tier exists.
 #include "l2_offload.hpp"
+#include "l2_reserve.hpp"   // Step 8z M3 column 4: one formula for the tier's free-memory reservation
+#include "l2_dyn_shape.hpp"     // Step 8z M3 column 4: how big one re-lay may be, given the evidence one look has
 
 #include "model.hpp"
 #include "expert_fill.hpp"
@@ -2273,7 +2275,10 @@ void preplan(Model& m, const std::vector<std::vector<char>>& resident, const std
         stage_mib = env_int("FNX_L2_PF_STAGE_MIB", 320);
         fill_mib = env_int("FNX_L2_FILL_MIB", 0);
         cap_env = env_num("FNX_L2_GIB", 8.0);
-        reserve = env_num("FNX_L2_RESERVE_GIB", 2.0);
+        // Step 8z M3 review 4: "auto" is a word, not a number, so it may not reach env_num (which would throw here and
+        // turn the tier off for a boot that only asked the formula). fnx::l2res reads the three states and throws for
+        // anything that is neither the word nor a number, which is the same exit this catch already gives.
+        reserve = fnx::l2res::named_gib();
     } catch (const std::exception&) {
         pp.asked = false;
         return;
@@ -2309,6 +2314,12 @@ void preplan(Model& m, const std::vector<std::vector<char>>& resident, const std
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return nope("cudaMemGetInfo failed");
     pp.free_gib = (double) free_b / GIB;
     pp.total_gib = (double) total_b / GIB;
+    // Step 8z M3 column 4: the reservation is one formula on one card (src/l2_reserve.hpp), not the 2.0 GiB default
+    // this file read and l2_pf.cu:613 then overrode with a hardcoded 2.0. The preplan and setup() must not disagree,
+    // so both ask the same function with the same three inputs; setup() prints the one line. resolve() is the
+    // three-state half of that: classic keeps the number it was given (2.0 when nobody said anything), "auto" and
+    // every zero boot ask the card, the external floor and the 10 % share.
+    reserve = fnx::l2res::resolve(reserve, pp.total_gib, fnx::l2res::external_gib());
     pp.reserve_gib = reserve;
     const double budget = tpopt::expert_budget_gib(pp.total_gib, pp.free_gib, reserve);   // the same rule as setup()'s
     pp.cap_gib = cap_env < budget ? cap_env : budget;
@@ -2436,7 +2447,7 @@ void setup(Model& m) {
     long long pf_floor_mib = 320;
     try {
         cap_env = env_num("FNX_L2_GIB", 8.0);
-        reserve = env_num("FNX_L2_RESERVE_GIB", 2.0);
+        reserve = fnx::l2res::named_gib();   // three states, not one number: see the preplan above and src/l2_reserve.hpp
         fill_mib = env_int("FNX_L2_FILL_MIB", 0);
         want_test = env_int("FNX_L2_SELFTEST", 1) != 0;
         // M2b-1's streaming ask, read here as well as in l2_pf.cu: this file decides how much of the envelope the
@@ -2489,7 +2500,23 @@ void setup(Model& m) {
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return off("cudaMemGetInfo failed");
     c.free_gib = (double) free_b / GIB;
     c.total_gib = (double) total_b / GIB;
+    const double named_reserve = reserve;
+    const double ext_reserve = fnx::l2res::external_gib();
+    const bool classic_keeps = (named_reserve != fnx::l2res::kNoNumber) && !zb;
+    reserve = fnx::l2res::resolve(named_reserve, c.total_gib, ext_reserve);
+    // The Decision is asked for the ceiling and for which input won, and it is asked with the SAME three numbers
+    // resolve() used -- a classic run keeps its number and is not overruled by a ceiling it never asked for, so the
+    // warning below is silenced for it (the external floor is a zero-boot contract; classic never reads
+    // FNX_L2_EXTERNAL_RESERVE_GIB anywhere else in this file).
+    const fnx::l2res::Decision res_dec =
+        fnx::l2res::decide(c.total_gib, ext_reserve, named_reserve == fnx::l2res::kNoNumber ? 0.0 : named_reserve);
     c.reserve_gib = reserve;
+    std::fprintf(stderr, "%s\n", fnx::l2res::line(c.total_gib, ext_reserve, named_reserve).c_str());
+    if (!classic_keeps && res_dec.external_over_ceiling)
+        std::fprintf(stderr, "fnx: l2: reserve: warning: FNX_L2_EXTERNAL_RESERVE_GIB=%.2f GiB is over the ceiling this"
+                             " %.1f GiB card can pay, so %.2f GiB is kept and whatever is holding that room may still"
+                             " be told to fit\n",
+                     ext_reserve, c.total_gib, reserve);
     fnx::load_phase("l2: setup: the tier's card opened (count, set, properties, free memory)", t_part);
     t_part = fnx::load_ms();
 
@@ -3730,6 +3757,8 @@ void note_route_counts(Model& m, const unsigned* counts, size_t n)
                 ++pools;
                 agg.built += s.built;
                 agg.dropped += s.dropped;
+                agg.seeded += s.seeded;                 // Step 8z M3 column 2: rows planted from bytes a pass had read
+                agg.promoted_drops += s.promoted_drops;  // ... and the frames a higher tier made redundant again
                 agg.refused += s.refused;
                 agg.refused_building += s.refused_building;
                 agg.refused_room += s.refused_room;
@@ -3764,13 +3793,14 @@ void note_route_counts(Model& m, const unsigned* counts, size_t n)
                          "pinned rows; %llu built, %llu dropped, %llu refused since boot"
                          " (room %llu, source %llu, building %llu), the prompt pass and the tier's fills found"
                          " %llu of %llu rows already here"
-                         " (fast pin %s); the prompt pass cuts %s\n",
+                         " (fast pin %s); the prompt pass cuts %s; %llu seeded, %llu frames back from promoted rows\n",
                          pools, (unsigned long long) (agg.mapped_bytes >> 20), (unsigned long long) (agg.cap_bytes >> 20),
                          agg.ready_rows, agg.building_rows, agg.pinned_rows, agg.built, agg.dropped, agg.refused,
                          agg.refused_room, agg.refused_source, agg.refused_building, agg.peek_hits,
                          agg.peek_hits + agg.peek_miss, fnx::l3::fast_pin() ? "on" : "off",
                          fnx::seat::zb_pf_direct() ? "straight into its stage (FNX_ZB_PF_DIRECT)"
-                                                   : "up through the pool (FNX_ZB_PF_DIRECT=0)");
+                                                   : "up through the pool (FNX_ZB_PF_DIRECT=0)",
+                         agg.seeded, agg.promoted_drops);
         }
     }
 }
@@ -4018,7 +4048,21 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
         bool file_src = false;    // Step 8z: no RAM row to come up from -- the bytes are staged out of the model's file
         size_t foff = 0;          // and where they sit inside that staging, which is sized by the file pairs alone
     };
-    const size_t ask = dyn_swap_n() > 0 ? (size_t) dyn_swap_n() : inside.size();
+    // Step 8z M3 column 4 (and the review's fix 2): one look's trade is sized by the evidence that look actually has,
+    // measured against THIS model's long turn -- not against FNX_L2_DYN_MIN_PICKS. `since` counts picks over every
+    // layer (:3852-3856 sums [decode|prompt][NL][NEXP]), so one routed row is TOPK x NL picks: on this 48-layer /
+    // top-10 build a 70-token probe is 33,600 picks and long-A-cold's 17,445-token prompt is 8,451,000, and 16,384
+    // was already behind all of them, which made the ratio dead for every turn over 35 tokens. The basis is
+    // FNX_L2_DYN_SHAPE_REF_TOKENS (2,048) x TOPK x NL, so a 32-layer / top-6 model gets its own number from the same
+    // word. A look of that length or longer answers the number this file has always used, and FNX_L2_DYN_SHAPE=0 --
+    // which is also what a classic environment answers, since shape_on()'s default is fnx::zero_boot() -- is the
+    // whole way back.
+    const std::size_t dyn_named = dyn_swap_n() > 0 ? (size_t) dyn_swap_n() : 0;   // 0 = as many as the arena holds
+    const unsigned long long dyn_basis = fnx::l2dyn::ref_picks(fnx::l2dyn::shape_ref_tokens(), TOPK, NL);
+    std::size_t ask = fnx::l2dyn::pairs_ask(fnx::l2dyn::shape_on(), dyn_named, since, dyn_basis);
+    if (ask == 0) ask = inside.size();
+    if (dyn_named != 0 && ask != dyn_named)
+        std::fprintf(stderr, "%s\n", fnx::l2dyn::shape_line(since, dyn_basis, dyn_named, ask).c_str());
     const bool verify = dyn_verify() != 0;
     std::vector<Pair> picked;
     size_t relay_bytes = 0, file_bytes = 0, slot_victims = 0, file_picked = 0;
@@ -4124,6 +4168,16 @@ void relay_picks(Model& m, const unsigned* counts, size_t n)
             file_pairs -= cut_bad;
             if (picked.empty()) return;
         }
+    }
+
+    // ---- Step 8z M3 column 4: the per-look twin of the picker's per-pair rule (l2_offload.cu:4045's "wanted at
+    //      least twice as much"). A look whose whole trade would move the tier's covered share by less than
+    //      FNX_L2_DYN_MIN_GAIN_PT (default 0.5 pt) is the arena changing its mind about a short turn, and the long
+    //      Codex turn that follows pays for it in L2 misses. Nothing has moved at this point -- the pairs are picked,
+    //      not parked -- so standing down costs no byte and no undo, exactly like the picker's own exit above.
+    if (!picked.empty() && !fnx::l2dyn::gain_ok(fnx::l2dyn::shape_on(), since, moved, fnx::l2dyn::min_gain_pt())) {
+        say("this look's pick would move the covered share by under the minimum gain: no re-lay this boundary");
+        return;
     }
 
     // ---- stop the tier taking more picks for the victims' rows before anything else happens. park() moves nothing,

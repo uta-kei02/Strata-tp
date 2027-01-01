@@ -2005,6 +2005,25 @@ int Engine::zero_hydrate(int max_rows) {
             if (wn.dirty)
                 ck(cudaMemcpy(ec.owner + ec.s0[wn.pool], wn.owner.data(), wn.owner.size() * sizeof(int),
                               cudaMemcpyHostToDevice), "zero boot: owners");
+        // Step 8z M3 column 2 (FNX_L3_DROP_PROMOTED): every expert named below has just been put onto this card's
+        // first tier, and the device sync above is what says the bytes are on the card -- so a page-locked copy of the
+        // same row in this layer's cold pool is bound spent on a row nobody can ask for any more. The rows that came
+        // OUT of the pool are already given back by the release(keep=false) just above; this is the other road, the
+        // one a Step 8z M3 seed can now create: the pass that seeded the pool is not the pass that hydrates the row,
+        // so the frame would otherwise sit there until the LRU picked it. drop_if_unpinned() takes only a frame with
+        // no reference on it -- drop_locked() re-checks the count after the state has moved and rolls the state back
+        // when a reader arrived in between -- so a decode worker copying the row right now keeps it.
+        // Off (FNX_L3_DROP_PROMOTED=0): not one call, and the pool holds what it held.
+        if (fnx::seat::l3_drop_promoted()) {
+            for (int l = 0; l < NL; ++l) {
+                std::vector<int>& es = x.read_e[(size_t) l];
+                if (es.empty() || (size_t) l >= x.w->cold_pool.size() || !x.w->cold_pool[(size_t) l] ||
+                    !x.w->cold_pool[(size_t) l]->pool)
+                    continue;
+                fnx::l3::Pool* pl = x.w->cold_pool[(size_t) l]->pool.get();
+                for (int e : es) (void) pl->drop_if_unpinned(e);
+            }
+        }
         // The file pages this card read go back to the host, coalesced into the runs it actually touched so a cold
         // neighbour's page is not handed over for nothing.
         if (m_.zb_drain_wanted()) {

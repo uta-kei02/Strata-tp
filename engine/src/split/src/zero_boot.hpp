@@ -810,6 +810,57 @@ inline bool zb_pf_cut_host() {
     return v;
 }
 
+// Step 8z M3 column 2: the two ends of the cold pool's life under a zero boot.
+//
+// FNX_ZB_PF_SEED (ON by default): may a pass that has ALREADY read a cold row's bytes hand a copy of them to the
+// card's cold pool, if and only if the pool has room for one without asking anybody else to give a row back
+// (l3_pool.hpp's seed_if_room)?
+//
+// Why a zero boot's pool starts the run empty: Step 8z B-1's direct cut (FNX_ZB_PF_DIRECT) writes a cold row straight
+// into the prompt's stage seats, and M2's fill scratch (FNX_ZB_FILL_SCRATCH) writes hydration rows straight into a
+// pinned ring on their way to VRAM. Neither road leaves anything in the pool, so the pool the DECODE lives on starts
+// at `0 ready` and builds its own rows one file read at a time -- the 2027-01-01 grow A/B measured exactly that: the
+// first decode window after the short pass paid `wall 58.65 ms` with `wait_l3 17.06` and `refused(building)` rising
+// all the way through it, while the same run's settled windows ran at 29.64 ms
+// (logs/tmp/s8z_gen_m1m2_live_ab_v3.txt's decprof lines, and the two pool lines around them). The bytes were in the
+// process's hands a moment earlier and were dropped.
+//
+// A seed is one memcpy at memory speed (the row is already in hand), it can never evict, `dropped` never moves
+// because of it, and once the bound is mapped full the lock-free mirror answers "no room" for about one atomic load.
+// It cannot read the file twice: it reads nothing.
+//
+// Off (FNX_ZB_PF_SEED=0): not one call, not one byte, and the pool fills exactly the way M2 left it.
+inline bool zb_pf_seed() {
+    static const bool v = []() {
+        try {
+            return env_int("FNX_ZB_PF_SEED", 1) != 0;
+        } catch (const std::exception&) {
+            return true;   // an unreadable setting keeps the cheaper road, as every other FNX_* switch does
+        }
+    }();
+    return v;
+}
+
+// FNX_L3_DROP_PROMOTED (ON by default): when a HIGHER tier takes a row over -- the loader parked it in the card's
+// VRAM (Engine::zero_hydrate's L1) or the tier raised it into its resident set -- may the pool take its page-locked
+// frame back for the next cold row?
+//
+// The frame is worth more to a row nothing holds yet than to a row two tiers already answer, and a frame the pool
+// cannot reuse is a row the decode gets refused for. Only UNPINNED rows are offered: drop_if_unpinned() goes through
+// drop_locked(), which does the state-first / count-second Dekker pair and rolls itself back if a reader arrived in
+// between, so a row a decode worker is copying is never taken out from under it -- the invariant FNX_L3_FAST_PIN and
+// PR #27 exist to keep. Off (0): no call, and a promoted row keeps its pool copy until the LRU picks it.
+inline bool l3_drop_promoted() {
+    static const bool v = []() {
+        try {
+            return env_int("FNX_L3_DROP_PROMOTED", 1) != 0;
+        } catch (const std::exception&) {
+            return true;
+        }
+    }();
+    return v;
+}
+
 // FNX_ZB_CLUSTER_MIN_ROWS: how many consecutive experts a run has to hold before it is worth naming as ONE span
 // rather than one span per row. read_spans() already answers a range of experts (src/expert_fill.hpp:250-271) and
 // coalesce_spans() already folds adjacent spans into whole runs (:305-330), so a wide run costs the drive one big

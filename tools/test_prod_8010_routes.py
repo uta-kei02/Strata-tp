@@ -43,7 +43,7 @@ DEPLOY = os.path.join(SCRIPTS, "deploy_prod_8010_grow.sh")
 CTL = os.path.join(SCRIPTS, "prod_8010_ctl.sh")
 
 STAGE_BIN = os.path.join(WORK, "logs", "tmp", "gatec_step1", "stage_strata", "engine", "strata-split-2-sm75")
-STAGE_MD5 = "851946bd55599dfc41fe8256a2d81256"                   # logs/tmp/s8z_gen_m2bugfix_gateB.txt（Step 8z 汎用化 M2-bugfix の host 側だけ。SASS 0 行差分）
+STAGE_MD5 = "aef6d554f6533a42a8b5a048ae6236f4"                   # logs/tmp/s8z_gen_m3_gateB.txt（Step 8z 汎用化 M3 の host 側だけ。SASS 0 行差分）
 GROW_DEFAULT_KNOBS = {"FNX_ZERO_BOOT_HYDRATE_ROWS": "1024",
                       # The bound stopped being a measured number and became a measured machine: cold_budget_mib()
                       # (src/zero_boot.hpp:198-221) answers unset / empty / "auto" with the host RAM planner's own
@@ -95,7 +95,34 @@ GROW_DEFAULT_KNOBS = {"FNX_ZERO_BOOT_HYDRATE_ROWS": "1024",
                       "FNX_ZB_FILL_SCRATCH_MIB": "auto",
                       "STRATA_TP_MLOCK_MAX_GIB": "auto",
                       "STRATA_TP_MEM_SWAP_MAX": "auto",
-                      "STRATA_TP_CPU_PCT": "auto"}
+                      "STRATA_TP_CPU_PCT": "auto",
+                      # Step 8z generalized M3 (the four v3-bottlecols). The live A/B of 2027-01-01 finished clean --
+                      # no SIGSEGV, "answered zero" 0, no output collapse -- and left four numbers on the table
+                      # (logs/tmp/s8z_gen_m1m2_live_ab_v3.txt).  FNX_ZB_PF_SEED plants the rows a pass has ALREADY
+                      # cut into l3_pool while there is room, without evicting anybody (l3_pool.hpp::seed_if_room):
+                      # M2's fill scratch took `built` 32,680 -> 7,142 and `dropped` 25,314 -> 0, and the price was a
+                      # pool at `0 ready` when the first decode window started -- `wall 58.65 ms`, `wait_l3 17.06`,
+                      # `refused(building) 71,066` against the settled 3.02 ms.  FNX_L3_DROP_PROMOTED is the same
+                      # ledger's other side: a row a HIGHER tier now holds (VRAM L1, or the 5070's resident set) gives
+                      # its page-locked host frame back, never a seat a reader is on.  FNX_L2_DYN_SHAPE bounds one
+                      # re-lay by the evidence one look has (l2_dyn_shape.hpp), because a 70-token probe moved
+                      # `249 pairs` and the next long Codex turn started at `10.1%` cover -- measured against THIS
+                      # model's own long turn (FNX_L2_DYN_SHAPE_REF_TOKENS x TOPK x NL = 983,040 picks here): a
+                      # look's counter is rows x TOPK x NL, so the old 16,384-pick floor sat behind every turn above
+                      # 35 tokens and the shape was dead code on the real box.  FNX_L2_RESERVE_GIB=auto means
+                      # "nobody named a number", spelled as the WORD and not as a 0 (an operator's 0 stays his 0):
+                      # the reservation comes out of l2_reserve.hpp's one formula (max of 1 GiB, 10 % of the card,
+                      # and what is held OUTSIDE the engine), and that outside number is derived below from
+                      # GROW_FREE_MIB_FLOOR -- until now l2_pf.cu's hardcoded 2.0 GiB floor silently outranked the
+                      # operator's knob and the 5070's 1,699 MiB of free VRAM stayed out of the tier's reach.
+                      # classic boots none of these: its unset FNX_L2_RESERVE_GIB reads 2.0 and resolve() keeps that
+                      # number without asking the formula, and shape_on() defaults to fnx::zero_boot() = off, so a
+                      # stripped classic boot gets the pre-M3 answers (seed/drop/shape exist only on zero-boot roads).
+                      "FNX_ZB_PF_SEED": "1",
+                      "FNX_L3_DROP_PROMOTED": "1",
+                      "FNX_L2_DYN_SHAPE": "1",
+                      "FNX_L2_RESERVE_GIB": "auto",
+                      "FNX_L2_EXTERNAL_RESERVE_GIB": "1.500"}
 # The pool bound went 8,192 -> 4,096 when Step 8z B-1 (src/prefill.cu's FNX_ZB_PF_DIRECT) took the cold rows of
 # the PROMPT road off the pinned pool, and back to 8,192 when the 230-turn run on top of B-1 measured what the
 # DECODE alone needs (logs/tmp/s8z_post_b1b4_gap_audit.md). 4,096 MiB / 48 layers is one 85.33 MiB slice =
@@ -1125,6 +1152,93 @@ class ControllerPlanTestCase(unittest.TestCase):
         self.assertEqual(classic.returncode, 0, classic.stdout + classic.stderr)
         classic_plan = [one for one in classic.stdout.splitlines() if "run_strata_prod_8010.sh" in one][0]
         for eng in sorted(GROW_DEFAULT_KNOBS):
+            self.assertIn("-u %s" % eng, classic_plan, "classic inherits %s\n%s" % (eng, classic_plan))
+            self.assertNotIn("%s=" % eng, classic_plan, "classic is still being told %s\n%s" % (eng, classic_plan))
+
+    def test_the_m3_knobs_are_wired_fail_closed_and_the_free_floor_becomes_the_reservation(self):
+        """Step 8z M3's five names: grow defaults them, junk is refused at 66, classic loses all five.
+
+        The point of this file's contract is that one number has one home.  The online growth loop's
+        `--free-mib-floor 1536` (GROW_FREE_MIB_FLOOR) and the engine's `FNX_L2_RESERVE_GIB` used to be two numbers
+        that both claimed to keep room on the 5070 -- and the engine's hardcoded 2.0 GiB floor won every time
+        (l2_pf.cu:613 before M3), so the loop's floor was a wish.  Here the MiB floor is converted once, on the plan
+        line, into FNX_L2_EXTERNAL_RESERVE_GIB, and FNX_L2_RESERVE_GIB=auto says "let the formula answer" -- the
+        word, not a 0: the engine reads three states (unset 2.0 / auto / a number) and a classic boot's unset is 2.0.
+        """
+        plain = self.ctl("start", "zeroboot-grow", "--dry-run")
+        self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+        plan = [one for one in plain.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+        for eng, val in (("FNX_ZB_PF_SEED", "1"), ("FNX_L3_DROP_PROMOTED", "1"), ("FNX_L2_DYN_SHAPE", "1"),
+                         ("FNX_L2_RESERVE_GIB", "auto"), ("FNX_L2_EXTERNAL_RESERVE_GIB", "1.500")):
+            self.assertIn("%s=%s" % (eng, val), plan, "%s is not a grow default:\n%s" % (eng, plan))
+        # the reference turn is the ENGINE's default until somebody names one, so a plain grow plan must not carry it
+        self.assertNotIn("FNX_L2_DYN_SHAPE_REF_TOKENS=", plan,
+                         "grow declared a reference turn the engine already answers at 2,048 rows:\n%s" % plan)
+        # the floor and the reservation are one number, in the unit each side speaks
+        self.assertIn("FNX_L2_EXTERNAL_RESERVE_GIB=1.500", plain.stdout,
+                      "the plan has to say where the 1.5 came from (GROW_FREE_MIB_FLOOR=1536)")
+        over = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"GROW_FREE_MIB_FLOOR": "3072"})
+        over_plan = [one for one in over.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+        # --dry-run names the loop only in summary; what the desk CAN check is that the same floor was carried to
+        # both sides of the house -- the loop's GROW_FREE_MIB_FLOOR and the engine's reservation, one derivation.
+        self.assertIn("GROW_FREE_MIB_FLOOR=3072", over.stdout,
+                      "the plan does not say which floor the reservation came from")
+        self.assertIn("FNX_L2_EXTERNAL_RESERVE_GIB=3.000", over_plan,
+                      "the engine kept the old floor while the loop moved to 3 GiB\n%s" % over_plan)
+        self.assertNotIn("FNX_L2_EXTERNAL_RESERVE_GIB=1.500", over_plan)
+
+        # the retreat and the guard rail, one name at a time
+        off = self.ctl("start", "zeroboot-grow", "--dry-run",
+                       extra={"ZB_PF_SEED": "0", "L3_DROP_PROMOTED": "0", "L2_DYN_SHAPE": "0",
+                              "L2_RESERVE_GIB": "2", "L2_EXTERNAL_RESERVE_GIB": "0"})
+        off_plan = [one for one in off.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+        for eng, val in (("FNX_ZB_PF_SEED", "0"), ("FNX_L3_DROP_PROMOTED", "0"), ("FNX_L2_DYN_SHAPE", "0"),
+                         ("FNX_L2_RESERVE_GIB", "2"), ("FNX_L2_EXTERNAL_RESERVE_GIB", "0")):
+            self.assertIn("%s=%s" % (eng, val), off_plan, "%s=%s did not reach the boot\n%s" % (eng, val, off_plan))
+
+        # review 4: the word and a number are different states, and numauto still lets a DECIMAL floor through (an
+        # autoword-only contract would have thrown the legitimate 1.5 away at rc=66).
+        named = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L2_RESERVE_GIB": "1.5"})
+        self.assertEqual(named.returncode, 0, named.stdout + named.stderr)
+        named_plan = [one for one in named.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+        self.assertIn("FNX_L2_RESERVE_GIB=1.5", named_plan,
+                      "an operator's 1.5 GiB is his own floor, not a spelling of auto\n%s" % named_plan)
+        self.assertNotIn("FNX_L2_RESERVE_GIB=auto", named_plan, "the declared number replaced the word\n%s" % named_plan)
+        # 0 stays a declared 0, and the reference turn is a fail-closed whole number
+        zero = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L2_RESERVE_GIB": "0"})
+        self.assertEqual(zero.returncode, 0, zero.stdout + zero.stderr)
+        zero_plan = [one for one in zero.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+        self.assertIn("FNX_L2_RESERVE_GIB=0", zero_plan, "0 has to reach the engine as 0, never as auto\n%s" % zero_plan)
+        ref = self.ctl("start", "zeroboot-grow", "--dry-run", extra={"L2_DYN_SHAPE_REF_TOKENS": "4096"})
+        self.assertEqual(ref.returncode, 0, ref.stdout + ref.stderr)
+        ref_plan = [one for one in ref.stdout.splitlines() if "run_strata_tp.sh" in one and "setsid" in one][0]
+        self.assertIn("FNX_L2_DYN_SHAPE_REF_TOKENS=4096", ref_plan,
+                      "a model with shorter turns cannot set its reference from the plan\n%s" % ref_plan)
+
+        for op in ("ZB_PF_SEED", "L3_DROP_PROMOTED", "L2_DYN_SHAPE"):
+            for garbage in ("2", "lots", "-1"):
+                bad = self.ctl("start", "zeroboot-grow", "--dry-run", extra={op: garbage})
+                self.assertEqual(bad.returncode, 66, "a bit knob took %s=%r\n%s" % (op, garbage, bad.stdout + bad.stderr))
+                self.assertIn(op, bad.stderr + bad.stdout)
+        for op, garbage in (("L2_RESERVE_GIB", "1.5.5"), ("L2_EXTERNAL_RESERVE_GIB", "-1"),
+                            ("L2_DYN_MIN_GAIN_PT", "0.6.0"), ("L2_RESERVE_GIB", "automatic"),
+                            ("L2_DYN_SHAPE_REF_TOKENS", "auto"), ("L2_DYN_SHAPE_REF_TOKENS", "0")):
+            bad = self.ctl("start", "zeroboot-grow", "--dry-run", extra={op: garbage})
+            self.assertEqual(bad.returncode, 66, "a number knob took %s=%r\n%s" % (op, garbage, bad.stdout + bad.stderr))
+            self.assertIn(op, bad.stderr + bad.stdout)
+
+        # classic never learned any of this, and an inherited value would change its tier
+        classic = self.ctl("start", "classic", "--dry-run", extra={"FNX_ZB_PF_SEED": "1", "FNX_L3_DROP_PROMOTED": "1",
+                                                                   "FNX_L2_DYN_SHAPE": "1",
+                                                                   "FNX_L2_DYN_SHAPE_REF_TOKENS": "4096",
+                                                                   "STRATA_TP_CPU_PCT": "75",
+                                                                   "FNX_L2_RESERVE_GIB": "auto",
+                                                                   "FNX_L2_EXTERNAL_RESERVE_GIB": "1.5"})
+        self.assertEqual(classic.returncode, 0, classic.stdout + classic.stderr)
+        classic_plan = [one for one in classic.stdout.splitlines() if "run_strata_prod_8010.sh" in one][0]
+        for eng in ("FNX_ZB_PF_SEED", "FNX_L3_DROP_PROMOTED", "FNX_L2_DYN_SHAPE", "FNX_L2_DYN_MIN_GAIN_PT",
+                    "FNX_L2_DYN_SHAPE_REF_TOKENS", "FNX_L2_RESERVE_GIB", "FNX_L2_EXTERNAL_RESERVE_GIB",
+                    "STRATA_TP_CPU_PCT"):
             self.assertIn("-u %s" % eng, classic_plan, "classic inherits %s\n%s" % (eng, classic_plan))
             self.assertNotIn("%s=" % eng, classic_plan, "classic is still being told %s\n%s" % (eng, classic_plan))
 

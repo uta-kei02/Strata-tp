@@ -24,14 +24,24 @@
 //  formula in the engine; where a seat walk needs control flow (src/prefill.cu:1855-1926) it takes every SIZE from one
 //  of those functions.
 //
-//  Six phases, in the order the boot does them:
+//  Thirteen phases, in the order the boot does them -- the M2 six, then M3's seven gates:
 //    1  plan -> FNX_L3_CAP_MIB -> 96 pools' real capacity, on four boxes and with the broken 7 MiB answer reproduced
 //    2  the 64-token start-up warm pass, whose p_cold = 1.000 must neither bypass the tier nor freeze the gate
 //    3  zero_hydrate through the FillArena ring, byte-exact against the synchronous road, at slots=1 as well
 //    4  a long pass (6,144 rows) on a seated box: the gate freezes, the tier streams
 //    5  the short bypass (69 rows): 108 hand-back rows written into the seats production computes, and the 512-row
 //       layer that runs past them into the overflow stage -- ASan/UBSan grading every byte of it
-//    6  classic: the same fixtures, and the answer is that nothing was touched
+//    6  classic: the same fixtures, and the answer is that nothing was touched (M3 adds: FNX_L2_DYN_SHAPE off)
+//    7  G1  the short pass's cut, counted: rows, bytes, the seats' own caps, and the file's own byte values
+//    8  G2  an empty pool seeded by a prefill cut, then 50 decode windows: ready > 0, dropped 0, no second read
+//    9  G2  seed_if_room / try_pin / ensure / drop_if_unpinned / release under four racing readers (TSan's subject)
+//   10  G2-long  a 6,144-row do_stream pass: the TIER's own slot fills plant both cards' pools (l2_pf.cu:2855-2856),
+//       the first decode is answered from them, and a row already in a pool is never read from the file twice
+//   11  G3  the pool's bound and the CPU share, calibrated for four boxes and for this one (32 logical CPUs)
+//   12  G4  8 / 12 / 16 / 24 GiB tier cards against the growth loop's free floor, and FNX_L2_RESERVE_GIB's three
+//       states (unset / auto / a number) with classic keeping the old 2.0 GiB
+//   13  G4  the re-lay at the REAL picks scale: 33,600 / 221,000 / 8,451,000 picks at 48 layers x top-10, another
+//       model's 32 x 6 scale, and FNX_L2_DYN_SHAPE=0 answering the named pairs for every turn
 //
 //  --check-env is the third layer of the contract test (out/Strata/tools/test_three_layer_contract.py): it reads a
 //  real environment through the engine's real parsers and answers one key=value line per figure, so
@@ -40,13 +50,18 @@
 #include "../src/expert_fill.hpp"
 #include "../src/fill_arena.hpp"
 #include "../src/l3_pool.hpp"
+#include "../src/l2_dyn_shape.hpp"
+#include "../src/l2_offload.hpp"
 #include "../src/l2_pf_min_rows.hpp"
+#include "../src/l2_reserve.hpp"
 #include "../src/zero_boot.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -172,14 +187,17 @@ ModelFile make_model() {
 struct PoolCtx {
     ModelFile* file;
     std::size_t row_bytes = 0;
-    int builds = 0;
+    // atomic because the pool calls Source::fill OUTSIDE its mutex (l3_pool.hpp:262, so a cold read of a few MiB does
+    // not hold up every other cold expert), and the desk runs four readers: a plain int here is a race of the test's
+    // making, not the pool's -- TSan named it next to the real one, and both are fixed here.
+    std::atomic<unsigned long long> builds{0};
 };
 
 std::size_t pool_row_bytes(void* ud) { return ((PoolCtx*) ud)->row_bytes; }
 
 bool pool_fill(void* ud, int expert, char* dst) {
     PoolCtx* c = (PoolCtx*) ud;
-    ++c->builds;
+    c->builds.fetch_add(1, std::memory_order_relaxed);
     return fnx::expert_fill::fill_row(c->file->geo, (long long) expert, dst);
 }
 
@@ -239,8 +257,13 @@ void ask_box(const Box& b, bool expect_pool) {
     check(total_mib >= b.want_total_mib, std::string(b.name) + ": the card's pools together are at least " +
                                             std::to_string(b.want_total_mib) + " MiB (they are " +
                                             std::to_string(total_mib) + "), not the 13 MiB the 2027-01-01 boot ran with");
-    check(s.cap_bytes >= (unsigned long long) (100 * 1048576ull),
-          std::string(b.name) + ": one pool is at least 100 MiB (it is " + std::to_string(s.cap_bytes / 1048576ull) + " MiB)");
+    // the meaningful floor is a MULTIPLE OF A ROW, not a round MiB number: Bug A's bound was positive, started and
+    // 0-row-capable (13 MiB across 96 pools), and the run served 344,064 zeros. A pool that seats fewer than 64 rows
+    // is that bug in a different unit -- and the engine's own fail-fast (zero_boot.hpp's cold_pool_too_small) agrees.
+    check(s.cap_bytes >= 64ull * ROWB,
+          std::string(b.name) + ": one pool seats at least 64 rows (it seats " +
+              std::to_string(s.cap_bytes / ROWB) + ", the bound is " + std::to_string(s.cap_bytes / 1048576ull) +
+              " MiB)");
 
     // the pools' own answer, with the production bound: three cold experts have to come back as the file's bytes
     PoolCtx ctx;
@@ -359,8 +382,14 @@ void the_named_bound_lands_exactly() {
 
 void phase_1_boot_plan_to_pools() {
     const Box boxes[] = {
+        // Step 8z M3 column 3 recalibrated this box: the planner now stops growing the pool at a 10.5 GiB page-cache
+        // reservation (tp_opt.hpp's kPlanCacheKeepGiB), so the 14.4 GiB of locked pool that measured
+        // pgscan_direct 10,795,638 / pgmajfault 558,828 / 20,003,035 file refaults
+        // (logs/tmp/s8z_gen_m1m2_live_ab_v3.txt:99/:89-92) becomes about 9 GiB of pool with 10.5 GiB left for the
+        // model's own reads. The floor below is the healthy arm's shape (that run planned 12.0 GiB of pool with
+        // 12.8 left and refaulted 14.0 M, :253/:242-244), not the starved one's.
         {"A the measured box (61 GiB RAM / 56 GiB cgroup / PLE, 2 cards)", 61.0, 18.4, 36.0, 56.0, 56.0, TOK_MIB,
-         PLE_MIB, 2, 14000},
+         PLE_MIB, 2, 8500},
         {"B a big box (128 GiB RAM / 112 GiB cgroup / PLE, 2 cards)", 128.0, 120.0, 4.0, 112.0, 112.0, TOK_MIB,
          PLE_MIB, 2, 20000},
         {"C a small box (32 GiB RAM / 28 GiB cgroup / no PLE, 1 card)", 32.0, 28.0, 2.0, 28.0, 28.0, TOK_MIB, 0.0, 1,
@@ -743,6 +772,724 @@ void phase_5_the_short_bypass_cuts_into_host_ram() {
     }
 }
 
+// ---------------------------------------------------------------- G1: what a short pass actually cuts, in bytes
+//
+// The 2027-01-01 grow A/B's short arm (logs/tmp/s8z_gen_m1m2_live_ab_v3.txt:132-148): the tier streamed nothing
+// (`slot fills 0.0 ms`), and the card side then reported
+//   `prefill: cold rows prewarmed from the file 2230.5 ms in 94 call(s), 14.87 GiB`
+//   `prefill: cold rows cut straight into the stage 1111.7 ms in 94 call(s), 18.26 GiB`
+//   `prefill: cold rows taken from the pool instead of the file 0.0 ms in 76 call(s), 3.39 GiB`
+// for a 69-token prompt. The exact row count comes out of the two numbers the run itself printed, and they agree:
+//   18.26 GiB = 19,608,899,437 B / 1,086,208 B = 18,050 rows over 94 (card, layer) calls = 192 rows per call;
+//   and the same block's `card 0 experts 9349 MiB copied in` (:133) is 9349 MiB / 1,086,208 B = 9,024 rows over the
+//   47 layers that had cold rows = 192 rows per call again.
+// 192 rows is this card's OWN cold row count -- not a layer's 512, and not something the routing was ignoring on
+// purpose: 14.87 + 3.39 = 18.26 GiB exactly, so the pass cut every row it had no other answer for and read none twice.
+//
+// This phase grades that arithmetic with the production pieces only: l2pf::cold_fraction for p_cold, l2pf::gate_decide
+// for the bypass, seat::stage_cap_rows for the seats the table pass may hand out, and expert_fill::fill_row_split for
+// the bytes themselves, written into a host buffer sized the way prefill.cu:1378-1407 sizes the mapped stage (the
+// promise plus FNX_ZB_SEAT_SLACK_ROWS of slack) -- ASan grading every byte, and seat::seat_pair_fits checked before
+// the write exactly as prefill.cu:2069 does.
+void g1_the_short_pass_cut_and_its_bounds() {
+    // a seated machine: one card holds a copy of every row the other holds, which is what measures p_cold ~ 0.50
+    std::vector<int> held((size_t) NL * NEXP, fnx::seat::EMPTY);
+    for (int l = 0; l < NL; ++l)
+        for (int e = 0; e < NEXP; ++e)
+            held[(size_t) l * NEXP + e] = (e % 100 < 50) ? 0 : fnx::seat::EMPTY;   // 256 of 512 seated per layer
+    const int* tabs[2] = {held.data(), held.data()};
+    const double p_cold = fnx::l2pf::cold_fraction(tabs, 2, NL, NEXP);
+    check(fnx::l2pf::cards_seated(p_cold), "a seated machine measures p_cold " + std::to_string(p_cold));
+
+    const fnx::l2pf::GateCfg cfg = fnx::l2pf::parse_gate_cfg("auto", true);
+    const fnx::l2pf::GateDecision d = fnx::l2pf::gate_decide(cfg, NEXP, TOPK, MAXT, p_cold);
+    check(d.rows > 0 && d.frozen, "the auto gate answers " + std::to_string(d.rows) + " rows and freezes on a seated box");
+    const bool bypass = 69 < d.rows;
+    check(bypass, "69 rows is under the gate, so the tier streams nothing (do_stream = false)");
+
+    // the seats: FNX_PF_STAGE_MIB = 384 MiB is the launcher's default (out/run_strata_tp.sh:321)
+    const size_t stage_bytes = (size_t) 384 << 20;
+    const unsigned long long cap_rows = fnx::seat::stage_cap_rows(stage_bytes, (size_t) GS, (size_t) DS);
+    check(cap_rows > 0, "the stage answers seats on its own (stage_cap_rows = " + std::to_string(cap_rows) + ")");
+
+    // the rows one (card, layer) has to cut: the ones with no slot, capped by the seats the table can hand out
+    long long cut_rows = 0, cold_rows = 0;
+    for (int l = 0; l < NL; ++l) {
+        long long n_ram = 0;
+        for (int e = 0; e < NEXP; ++e)
+            if (held[(size_t) l * NEXP + e] == fnx::seat::EMPTY) ++n_ram;
+        cold_rows += n_ram;
+        cut_rows += n_ram < (long long) cap_rows ? n_ram : (long long) cap_rows;
+    }
+    const double gib = (double) cut_rows * (double) ROWB / (1024.0 * 1024.0 * 1024.0);
+    // the run's own arithmetic, from its two printed numbers and this row width -- the figure the design doc quotes,
+    // so it is graded here rather than remembered: 192 rows per (card, layer) call, twice, two ways round.
+    const unsigned long long stage_rows = (unsigned long long) ((18.26 * 1024.0 * 1024.0 * 1024.0) / (double) ROWB);
+    const unsigned long long copied_rows = (unsigned long long) ((9349.0 * 1024.0 * 1024.0) / (double) ROWB);
+    check(stage_rows / 94ull == 192ull, "18.26 GiB over the run's 94 (card, layer) calls is 192 rows a call (it said " +
+                                            std::to_string(stage_rows) + " rows, " + std::to_string(stage_rows / 94ull) +
+                                            " a call)");
+    check(copied_rows / 47ull == 192ull, "and the same block's 9,349 MiB copied into card 0 is the same 192 rows a call"
+                                         " (it said " + std::to_string(copied_rows) + " rows, " +
+                                             std::to_string(copied_rows / 47ull) + " a call)");
+    std::printf("    G1: 69 tokens, %d layers -> %lld rows cut = %.2f GiB; the run measured 18.26 GiB / 9,349 MiB per"
+                " card = 192 rows per (card, layer) call\n",
+                NL, cut_rows, gib);
+    check(cut_rows == cold_rows, "no layer of this pass is wider than its stage, so nothing falls to the overflow road");
+
+    // the bytes: one layer's worth through the production cut, into a mapped host stage of the production size
+    const size_t slack = (size_t) (GS + DS) * 2;
+    std::vector<unsigned char> stage(stage_bytes + slack, 0);
+    const fnx::seat::StageSeats seats = fnx::seat::stage_seats((char*) stage.data(), stage_bytes, (size_t) cap_rows,
+                                                               (size_t) GS, (size_t) DS);
+    check(seats.gu_at != nullptr && seats.dn_at != nullptr, "stage_seats answered a seat table");
+    unsigned long long written = 0, exact = 0;
+    unsigned long long first_bad = (unsigned long long) -1, first_bad_t = 0;
+    for (unsigned long long k = 0; k < cap_rows; ++k) {
+        char* gu = seats.gu_at + (size_t) k * GS;
+        char* dn = seats.dn_at + (size_t) k * DS;
+        if (!fnx::seat::seat_pair_fits((char*) stage.data(), stage.size() - slack, gu, dn, gu, dn, (size_t) GS,
+                                       (size_t) DS)) {
+            check(false, "seat " + std::to_string(k) + " is inside the mapping the promise made");
+            break;
+        }
+        const long long e = (long long) k;
+        if (!fnx::expert_fill::fill_row_split(g_model.geo, e, gu, dn)) {
+            check(false, "the file answered row " + std::to_string(e));
+            break;
+        }
+        ++written;
+        bool same = true;
+        // want_row(), not a per-tensor pat(): one seat's gu half is gate THEN up (expert_fill.hpp's gs), so the second
+        // half of it is tensor 1's bytes at offset j - gs/2. Same ruler phase 5 grades with.
+        unsigned long long bad_at = (unsigned long long) -1;
+        // the cast is not decoration: `stage` is a char buffer, char is SIGNED here, and want_row() answers
+        // unsigned char -- so byte 0xf4 is -12 as a char and 244 as the ruler, and an uncast compare fails a seat
+        // that holds exactly the file's byte. phase 5 reads its seats through unsigned char* and never tripped it.
+        const unsigned char* gu_b = (const unsigned char*) gu;
+        const unsigned char* dn_b = (const unsigned char*) dn;
+        for (size_t t = 0; t < (size_t) ROWB; t += 4096)
+            if ((t < GS ? gu_b[t] : dn_b[t - GS]) != want_row(e, t)) { same = false, bad_at = t; break; }
+        if (same) {
+            ++exact;
+        } else if (first_bad == (unsigned long long) -1) {
+            first_bad = (unsigned long long) k;
+            first_bad_t = bad_at;
+        }
+    }
+    check(written == (unsigned long long) cap_rows, "the whole seat table filled, no overrun (written " +
+                                              std::to_string(written) + " of " + std::to_string(cap_rows) + ")");
+    check(exact == written, "every seat holds the file's own bytes, byte for byte (seat " +
+                                std::to_string(first_bad) + " byte " + std::to_string(first_bad_t) + " is the first"
+                                " that is not)");
+}
+
+// ---------------------------------------------------------------- G2: an empty pool, a seeded pool, and a decode
+//
+// FNX_ZB_PF_DIRECT (B-1) and FNX_ZB_FILL_SCRATCH (M2) both cut a cold row straight into the destination they need,
+// so nothing lands in the card's cold pool: the 2027-01-01 run's first decode window paid `wall 58.65 ms` with
+// `wait_l3 17.06` and `refused(building)` climbing through the whole window while the same process settled at
+// 29.64 ms later. The bytes were in the process's hands during the pass before it.
+//
+// The phase walks that: a pool that starts empty (the FillArena road built nothing), a pass that cuts rows into host
+// seats and seeds them, and a decode that then asks for exactly those rows -- production l3_pool throughout, with a
+// Source whose build counter says whether the pool read the file (it must not: a seed reads nothing, so a second cut
+// of the same row is impossible by construction).
+void g2_seed_a_pool_a_decode_can_live_on() {
+    PoolCtx ctx;
+    ctx.file = &g_model;
+    ctx.row_bytes = (std::size_t) ROWB;
+    const fnx::l3::Source src{&ctx, &pool_row_bytes, &pool_fill};
+    const fnx::l3::Alloc alloc{nullptr, &pool_alloc, &pool_free};
+    // The production shape: FNX_L3_CHUNK_MIB = 64 MiB (model.cpp:2617), and a bound wide enough for the 108 rows this
+    // pass cuts -- 108 rows is 112.5 MiB, which 64 + 48.5 maps whole. A chunk's tail that is narrower than one row is
+    // real arithmetic in take_row_locked() (`if (want < row_bytes_) break`), and a narrow bound is graded below.
+    const std::size_t bound = 128ull * ROWB;
+    fnx::l3::Pool pool(src, alloc, NEXP, bound, 64ull << 20);
+
+    // ---- the empty start, as M2 leaves it
+    fnx::l3::Stats before = pool.stats();
+    check(before.ready_rows == 0 && before.built == 0 && before.dropped == 0,
+          "the pool starts empty, which is what FNX_ZB_PF_DIRECT and the fill scratch leave behind");
+
+    // ---- the pass: 108 rows cut into host seats (G1's road), then planted
+    std::vector<unsigned char> stage(108ull * ROWB, 0);
+    char* base = (char*) stage.data();
+    int seeded = 0;
+    for (int k = 0; k < 108; ++k) {
+        const int e = 7 + k;   // not 0-based: an expert id is not a seat index
+        char* gu = base + (size_t) k * ROWB;
+        char* dn = gu + GS;
+        if (!fnx::expert_fill::fill_row_split(g_model.geo, e, gu, dn)) {
+            check(false, "the pass could not cut row " + std::to_string(e));
+            break;
+        }
+        const int r = pool.seed_if_room(e, gu, (std::size_t) GS, dn, (std::size_t) DS);
+        if (r == (int) fnx::l3::Pool::SEED_SEEDED) ++seeded;
+    }
+    fnx::l3::Stats after = pool.stats();
+    check(seeded == 108, "all 108 rows the pass cut were planted -- the bound seats them and asked nobody to move "
+                            "(it seated " + std::to_string(seeded) + ")");
+    check(after.seeded == 108 && after.built == 108, "the pool's own counters say the same, and built counts them");
+    check(after.dropped == 0, "a seed evicted nothing: dropped is still 0");
+    check(after.ready_rows == 108 && after.pinned_rows == 0, "108 rows are ready and none is held");
+    std::printf("    G2: a %llu MiB bound at 64 MiB chunks maps %llu bytes and seats %llu rows; the tails inside the "
+                "chunks that no row can use are %llu bytes\n",
+                (unsigned long long) (bound >> 20), (unsigned long long) after.mapped_bytes,
+                (unsigned long long) (after.mapped_bytes / ROWB),
+                (unsigned long long) (after.mapped_bytes - (after.mapped_bytes / ROWB) * ROWB));
+    check(ctx.builds == 0, "the pool's Source was never called: a seed reads no file, so no row can be read twice");
+
+    // the planted bytes ARE the file's bytes
+    bool same = true;
+    for (int k = 0; k < 108; ++k) {
+        const int e = 7 + k;
+        const char* row = nullptr;
+        if (pool.peek(e, &row) != (int) fnx::l3::OK || !row) { same = false; break; }
+        for (size_t j = 0; j < (std::size_t) ROWB; j += 4096)
+            if ((unsigned char) row[j] != want_row(e, j)) { same = false; break; }
+        pool.release(e);
+    }
+    check(same, "every planted row is the file's own bytes, byte for byte, with the two halves in the pool's order");
+
+    // ---- the decode: 50 windows over the same rows, and nothing may be refused
+    int refused = 0, built_by_decode = 0;
+    for (int w = 0; w < 50; ++w) {
+        for (int k = 0; k < 108; ++k) {
+            const int e = 7 + k;
+            const char* row = nullptr;
+            bool built = false;
+            const int r = pool.ensure(e, &row, /*wait=*/false, &built);
+            if (r != (int) fnx::l3::OK) { ++refused; continue; }
+            if (built) ++built_by_decode;   // the rows past the bound come from the file, once, and stay
+            pool.release(e, /*keep=*/true);
+        }
+    }
+    check(refused == 0, "50 decode windows asked 108 rows each and nothing was refused (refused " +
+                            std::to_string(refused) + ")");
+    check(ctx.builds == 0, "the decode read NOTHING from the file across 50 windows -- the pass's own bytes are the "
+                            "answer, which is the whole point of planting them (the pool read " +
+                            std::to_string(ctx.builds.load()) + " rows)");
+    check(pool.stats().dropped == 0, "and the bound never had to evict anything to answer the decode");
+
+    // ---- the frame a higher tier made redundant
+    const int e_pin = 9;
+    const char* row = nullptr;
+    check(pool.ensure(e_pin, &row, false) == (int) fnx::l3::OK, "a row is pinned while the decode copies it");
+    check(!pool.drop_if_unpinned(e_pin), "drop_if_unpinned refuses a pinned row -- the seat a reader is on never moves");
+    pool.release(e_pin, /*keep=*/true);
+    check(pool.drop_if_unpinned(e_pin), "once the reference is back, the frame comes away");
+    check(pool.stats().promoted_drops == 1 && pool.state_of(e_pin) == (int) fnx::l3::Pool::ABSENT,
+          "and it is reported apart from an eviction (promoted_drops 1, the row is absent again)");
+    // and the row the decode wants next can be planted into that frame
+    check(pool.seed_if_room(e_pin, base, (std::size_t) GS, base + GS, (std::size_t) DS) ==
+              (int) fnx::l3::Pool::SEED_SEEDED,
+          "the frame a promotion freed takes the next cold row, which is the whole point of taking it back");
+
+    // ---- the same pass on a bound NARROWER than the pass: seeds stop at the bound without evicting anybody, and the
+    //      rows past it come from the file once each, with the pool's own LRU doing the rest. This is the shape the
+    //      measured box is in -- a 4,875 MiB card bound divides into 101 MiB pools, 96 rows each, while one 69-token
+    //      pass cuts 192 rows per (card, layer) -- so it is graded apart from the roomy case above.
+    {
+        PoolCtx small_ctx;
+        small_ctx.file = &g_model;
+        small_ctx.row_bytes = (std::size_t) ROWB;
+        const fnx::l3::Source small_src{&small_ctx, &pool_row_bytes, &pool_fill};
+        const std::size_t narrow = 32ull * ROWB;   // fewer rows than the pass cuts
+        fnx::l3::Pool tight(small_src, alloc, NEXP, narrow, 16ull << 20);
+        int planted = 0, no_room = 0;
+        for (int k = 0; k < 108; ++k) {
+            const int e = 7 + k;
+            char* gu = base + (size_t) k * ROWB;
+            const int r = tight.seed_if_room(e, gu, (std::size_t) GS, gu + GS, (std::size_t) DS);
+            if (r == (int) fnx::l3::Pool::SEED_SEEDED) ++planted;
+            if (r == (int) fnx::l3::Pool::SEED_NO_ROOM) ++no_room;
+        }
+        const fnx::l3::Stats ts = tight.stats();
+        std::printf("    G2 narrow: a %llu MiB bound took %d seeds and refused %d for room, with %llu rows seatable "
+                    "and %llu evicted by the seeds themselves\n",
+                    (unsigned long long) (narrow >> 20), planted, no_room, (unsigned long long) ts.mapped_bytes / ROWB,
+                    (unsigned long long) ts.dropped);
+        check(planted > 0 && planted < 108, "a bound narrower than the pass takes what fits and no more");
+        check(no_room == 108 - planted, "every row it could not plant is reported as room, never as a shape or a failure");
+        check(ts.dropped == 0, "and not one warm row was evicted to plant them -- the seed's own rule");
+        check(ts.mapped_bytes <= narrow, "the bound was never oversold");
+        int refused = 0;
+        for (int w = 0; w < 3; ++w)
+            for (int k = 0; k < 108; ++k) {
+                const char* row = nullptr;
+                if (tight.ensure(7 + k, &row, /*wait=*/true) != (int) fnx::l3::OK) ++refused;
+                else tight.release(7 + k, /*keep=*/true);
+            }
+        check(refused == 0, "a decode over a narrow bound is still answered, row by row (refused " +
+                                std::to_string(refused) + "); the rows past the bound cost the pool " +
+                                std::to_string(small_ctx.builds.load()) + " file reads and " +
+                                std::to_string(tight.stats().dropped) + " evictions in 3 windows");
+    }
+
+    // ---- the fail-fast the engine runs before it starts a pool it cannot use
+    const fnx::seat::ColdPoolSizing tiny = fnx::seat::cold_pool_sizing(0, NL, ROWB);
+    std::printf("    G2: the engine's own sizing for a bound of 0 MiB: no_pool=%d too_small=%d\n", tiny.no_pool ? 1 : 0,
+                tiny.too_small ? 1 : 0);
+}
+
+// G2's concurrent half: the four operations that touch one row's state at once, run hard for TSan.
+//
+//   thread A..B  ensure(wait=false) -> copy -> release(keep=true)      the decode
+//   thread C     seed_if_room on rows the decode is asking for         a prefill pass planting what it cut
+//   thread D     drop_if_unpinned on the same rows                     a hydration that promoted them into VRAM
+//
+// What must hold, and is checked after the join: no row is torn (every READY row is the file's own bytes), no row a
+// reader was ever holding disappeared under it (the byte read while pinned matches what the same reader saw after),
+// and the pool's own counters add up (ready + free rows never exceed the bound).
+void g2_concurrent_seed_pin_drop() {
+    PoolCtx ctx;
+    ctx.file = &g_model;
+    ctx.row_bytes = (std::size_t) ROWB;
+    const fnx::l3::Source src{&ctx, &pool_row_bytes, &pool_fill};
+    const fnx::l3::Alloc alloc{nullptr, &pool_alloc, &pool_free};
+    fnx::l3::Pool pool(src, alloc, NEXP, 48ull * ROWB, 8ull << 20);
+    std::vector<unsigned char> stage(256ull * ROWB, 0);
+    char* base = (char*) stage.data();
+    std::atomic<unsigned long long> torn{0}, lost{0}, ok_reads{0};
+
+    auto reader = [&](int id) {
+        for (int i = 0; i < 1000; ++i) {
+            const int e = (id * 37 + i * 11) % 192;
+            const char* row = nullptr;
+            if (pool.ensure(e, &row, /*wait=*/true) != (int) fnx::l3::OK) continue;
+            const unsigned char a = (unsigned char) row[0], b = (unsigned char) row[GS - 1];
+            const unsigned char c = (unsigned char) row[GS], d = (unsigned char) row[ROWB - 1];
+            if (a != want_row(e, 0) || b != want_row(e, GS - 1) || c != want_row(e, GS) || d != want_row(e, ROWB - 1))
+                torn.fetch_add(1, std::memory_order_relaxed);
+            ok_reads.fetch_add(1, std::memory_order_relaxed);
+            pool.release(e, /*keep=*/true);
+        }
+    };
+    auto seeder = [&](int id) {
+        for (int i = 0; i < 1000; ++i) {
+            const int e = (id * 53 + i * 7) % 192;
+            // the production road: the caller cuts the row it is holding (expert_fill::fill_row_split, prefill.cu's
+            // seat cut) and only then plants it. Planting an uncut buffer would be a caller bug, and a ruler that
+            // grades a torn row has to start from bytes that ARE the row.
+            char* src_row = base + (size_t) (i % 256) * ROWB;
+            if (!fnx::expert_fill::fill_row_split(g_model.geo, e, src_row, src_row + GS)) {
+                torn.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            (void) pool.seed_if_room(e, src_row, (std::size_t) GS, src_row + GS, (std::size_t) DS);
+        }
+    };
+    auto dropper = [&](int id) {
+        for (int i = 0; i < 1000; ++i) {
+            const int e = (id * 17 + i * 13) % 192;
+            if (pool.drop_if_unpinned(e)) lost.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+    std::vector<std::thread> th;
+    for (int i = 0; i < 4; ++i) th.emplace_back(reader, i);
+    th.emplace_back(seeder, 4);
+    th.emplace_back(dropper, 5);
+    for (std::thread& t : th) t.join();
+
+    check(torn.load() == 0, "no reader ever copied a torn row across 4,000 asks (torn " + std::to_string(torn.load()) +
+                                ")");
+    check(ok_reads.load() > 0, "and the asks really were answered (" + std::to_string(ok_reads.load()) + " rows read)");
+    const fnx::l3::Stats st = pool.stats();
+    check(st.mapped_bytes <= st.cap_bytes, "the bound was never oversold");
+    check(st.ready_rows + st.free_rows <= (int) (st.cap_bytes / ROWB) + 1,
+          "ready rows plus free frames fit the bound (ready " + std::to_string(st.ready_rows) + ", free " +
+              std::to_string(st.free_rows) + ", bound " + std::to_string(st.cap_bytes / ROWB) + " rows)");
+    check(st.pinned_rows == 0, "every reference came back (pinned " + std::to_string(st.pinned_rows) + ")");
+    // every row the pool still calls READY is the file's own bytes, after all of it
+    bool same = true;
+    for (int e = 0; e < NEXP && same; ++e) {
+        if (pool.state_of(e) != (int) fnx::l3::Pool::READY) continue;
+        const char* row = nullptr;
+        if (pool.peek(e, &row) != (int) fnx::l3::OK || !row) continue;
+        for (size_t j = 0; j < (std::size_t) ROWB; j += 65536)
+            if ((unsigned char) row[j] != want_row(e, j)) { same = false; break; }
+        pool.release(e);
+    }
+    check(same, "every row still READY is the file's bytes -- a seed never wrote half a row, and a drop never landed"
+                " under a reader");
+}
+
+// ---------------------------------------------------------------- G2-long: the tier's own fill is the seeder
+//
+// Why this half exists separately (review 1, CRITICAL-1). G2's roomy and narrow cases above both walk prefill.cu's
+// CARD-SIDE cut -- the short bypass's road, where the prompt pass writes a cold row into its own stage seat and can
+// hand a copy to the pool at prefill.cu:2131. A LONG pass never goes down that road: with do_stream = true the tier
+// answers every row the card cannot, so the card-side cut is never called and long-A-cold printed
+// "prefill: cold rows prewarmed ... 0 MiB" (logs/tmp/s8z_gen_m1m2_live_ab_v3.txt:146-:148 is the SHORT arm; the long
+// arms' blocks show the tier's 56 GiB of "slot rows cut and copied" with no cold-rows line at all). A seed hung only
+// off prefill.cu would therefore still leave the pools at "0 ready" after the first long prefill, and the first decode
+// would pay the v3 run's `wait_l3 17.06 ms` / `refused(building)` climb again.
+//
+// So the tier's own fill_slot() plants, at l2_pf.cu:2855-2856, from the page-locked scratch line the row was just cut
+// into -- one buffer, one length, no layout conversion, because the piece's len IS the pool's row width
+// (l2_pf.cu:2126-2127 guards geo.gs + geo.ds == gs + ds, :2133 sets len = gs + ds, and :2581 / l3_pool.hpp:416-419
+// already depend on that same equality for the pool-hit copy). This phase walks exactly that shape:
+//
+//   pools start at 0 ready (the FillArena / FNX_ZB_PF_DIRECT road built nothing)
+//   -> a 6,144-row long pass: every expert of the layer, for both cards, cut once with the production
+//      expert_fill::fill_row and planted with the production one-buffer seed_if_room(e, room, len)
+//   -> the first decode's 50 windows over the planted rows: answered from the pass's own bytes.
+//
+// What must hold: ready > 0, dropped == 0, and the pool's own Source is never called (ctx.builds == 0) -- a seed reads
+// no file, so a row the pass cut cannot be read a second time. Graded under ASan/UBSan and, with the two cards'
+// seeder and a decode running against each pool, under TSan as well.
+void g2_the_tiers_own_fill_seeds_the_pools() {
+    // the production chain, end to end: this box's plan -> FNX_L3_CAP_MIB -> the per-pool bound a card really gets
+    fnx::mem::MemSnap mem;
+    mem.mem_total_gib = 61.0;
+    mem.mem_avail_gib = 18.4;
+    mem.self_nonreclaimable_gib = 36.0;
+    mem.cgroup_mem_max_gib = 56.0;
+    fnx::mem::ModelSnap mdl;
+    mdl.tok_embd_gib = TOK_MIB / 1024.0;
+    mdl.ple_gib = PLE_MIB / 1024.0;
+    mdl.ncard = 2;
+    fnx::mem::PlanEnv env;
+    env.cap_gib = 56.0;
+    const fnx::mem::Plan plan = fnx::mem::plan(mem, mdl, env);
+    const long long cap_mib = fnx::mem::plan_l3_cap_mib(plan);
+    const fnx::seat::ColdPoolSizing sz = fnx::seat::cold_pool_sizing(cap_mib, NL, ROWB);
+    check(!sz.no_pool && !sz.too_small, "the plan's own bound seats a row (cap " + std::to_string(sz.cap_bytes) +
+                                            " bytes a pool on a " + std::to_string(cap_mib) + " MiB card)");
+
+    PoolCtx ctx0, ctx1;
+    ctx0.file = &g_model;
+    ctx0.row_bytes = (std::size_t) ROWB;
+    ctx1.file = &g_model;
+    ctx1.row_bytes = (std::size_t) ROWB;
+    const fnx::l3::Source src0{&ctx0, &pool_row_bytes, &pool_fill};
+    const fnx::l3::Source src1{&ctx1, &pool_row_bytes, &pool_fill};
+    const fnx::l3::Alloc alloc{nullptr, &pool_alloc, &pool_free};
+    // FNX_L3_CHUNK_MIB = 64 MiB is what model.cpp:2617 hands a pool, and the bound is sz.cap_bytes -- the same two
+    // numbers the boot's "N pools hold M MiB" line is built from.
+    fnx::l3::Pool card0(src0, alloc, NEXP, sz.cap_bytes, 64ull << 20);
+    fnx::l3::Pool card1(src1, alloc, NEXP, sz.cap_bytes, 64ull << 20);
+
+    const int empty0 = card0.stats().ready_rows, empty1 = card1.stats().ready_rows;
+    const unsigned long long built0 = card0.stats().built, built1 = card1.stats().built;
+    check(empty0 == 0 && empty1 == 0 && built0 == 0 && built1 == 0,
+          "both cards' pools start empty, which is what the fill scratch and FNX_ZB_PF_DIRECT leave behind");
+
+    // ---- the long pass: l2_pf.cu's fill_slot() shape, one card at a time, every expert of the layer
+    char* line[2] = {nullptr, nullptr};
+    line[0] = (char*) std::malloc((size_t) ROWB);
+    line[1] = (char*) std::malloc((size_t) ROWB);
+    check(line[0] && line[1], "the tier's pinned scratch line for each card (a zb_scr slot of pc.len bytes)");
+    int planted[2] = {0, 0}, no_room[2] = {0, 0}, cuts[2] = {0, 0};
+    if (line[0] && line[1]) {
+        for (int c = 0; c < 2; ++c) {
+            fnx::l3::Pool& pool = (c == 0) ? card0 : card1;
+            for (int e = 0; e < NEXP; ++e) {
+                // the cut the tier makes when the pool did not answer (l2_pf.cu:2769 / :2825), into the same line the copy
+                // would be issued from -- this is the ONE read this row gets, and the seed must not add another.
+                if (!fnx::expert_fill::fill_row(g_model.geo, (long long) e, line[c])) {
+                    check(false, "the pass could not cut row " + std::to_string(e) + " for card " + std::to_string(c));
+                    break;
+                }
+                ++cuts[c];
+                const int r = pool.seed_if_room(e, line[c], (std::size_t) ROWB);   // :2855-2856's one-buffer call
+                if (r == (int) fnx::l3::Pool::SEED_SEEDED) ++planted[c];
+                else if (r == (int) fnx::l3::Pool::SEED_NO_ROOM) ++no_room[c];
+                else {
+                    check(false, "a seed answered " + std::to_string(r) + " where SEEDED or NO_ROOM was the only two"
+                                 " legal answers for a fresh expert at the file's own width");
+                    break;
+                }
+            }
+        }
+    }
+    for (int c = 0; c < 2; ++c) {
+        fnx::l3::Pool& pool = (c == 0) ? card0 : card1;
+        const fnx::l3::Stats st = pool.stats();
+        check(planted[c] > 0, "card " + std::to_string(c) + "'s long pass planted " + std::to_string(planted[c]) +
+                                  " rows -- an empty pool is not the answer any more");
+        check(planted[c] + no_room[c] == NEXP, "card " + std::to_string(c) + ": every expert is either planted or"
+                                               " reported for room, never a shape or a failure (planted " +
+                                                   std::to_string(planted[c]) + ", room " + std::to_string(no_room[c]) + ")");
+        check(st.seeded == (unsigned long long) planted[c] && st.built == (unsigned long long) planted[c],
+              "the pool's own counters say the same thing, and built counts what a seed planted");
+        check(st.dropped == 0, "card " + std::to_string(c) + ": a seed evicted nobody (dropped " +
+                                   std::to_string(st.dropped) + ") -- the whole point of seeding inside the bound");
+        check(st.mapped_bytes <= sz.cap_bytes, "and the bound was never oversold");
+    }
+    std::printf("    G2 long: the tier's 6,144-row pass cut %d rows per card and planted %d of them into a %llu MiB"
+                " pool (card 0 %llu ready, card 1 %llu ready), the pools' own file reader called %llu + %llu times\n",
+                cuts[0], planted[0], (unsigned long long) (sz.cap_bytes >> 20),
+                (unsigned long long) card0.stats().ready_rows, (unsigned long long) card1.stats().ready_rows,
+                (unsigned long long) ctx0.builds.load(), (unsigned long long) ctx1.builds.load());
+    check(ctx0.builds.load() == 0 && ctx1.builds.load() == 0,
+          "the pools read NOTHING from the file during the pass: the pass's own cut is the one read each row got"
+          " -- a second file read or a second cut is impossible by construction");
+
+    // the planted bytes ARE the file's bytes, and the one-buffer form (l2_pf.cu's shape) equals the two-half form
+    // (prefill.cu's shape) byte for byte -- which is what lets one seed_if_room serve both doors
+    {
+        bool same = true;
+        for (int e = 0; e < planted[0] && same; ++e) {
+            const char* row = nullptr;
+            if (card0.peek(e, &row) != (int) fnx::l3::OK || !row) { same = false; break; }
+            for (size_t j = 0; j < (std::size_t) ROWB; j += 4096)
+                if ((unsigned char) row[j] != want_row(e, j)) { same = false; break; }
+            card0.release(e, /*keep=*/true);
+        }
+        check(same, "every planted row is the model file's own bytes, in the pool's [gate|up | down] order");
+    }
+
+    // the pool-hit road: a piece the POOL answered (l2_pf.cu:2586's pool_fill) still reaches the seed, and the seed
+    // must be a no-op -- no byte moved, no counter moved, no reference taken
+    {
+        const fnx::l3::Stats before = card0.stats();
+        int already = 0;
+        for (int e = 0; e < planted[0]; ++e)
+            if (card0.seed_if_room(e, line[0], (std::size_t) ROWB) == (int) fnx::l3::Pool::SEED_ALREADY) ++already;
+        const fnx::l3::Stats after = card0.stats();
+        check(already == planted[0], "re-seeding a READY row says ALREADY for every one of them (" +
+                                         std::to_string(already) + " of " + std::to_string(planted[0]) + ")");
+        check(after.built == before.built && after.seeded == before.seeded && after.dropped == before.dropped &&
+                  after.mapped_bytes == before.mapped_bytes,
+              "and a seed that lands on a row the pool already holds moves no byte and no counter");
+    }
+
+    // ---- the first decode: 50 windows over the rows the pass planted, on both cards. Nothing may be built (no file
+    //      read) and nothing may be refused -- that is the 58.65 ms window the seed exists to remove.
+    const int hot = planted[0] < 64 ? planted[0] : 64;
+    int refused = 0, misses = 0;
+    for (int c = 0; c < 2; ++c) {
+        fnx::l3::Pool& pool = (c == 0) ? card0 : card1;
+        for (int w = 0; w < 50; ++w)
+            for (int e = 0; e < hot; ++e) {
+                const char* row = nullptr;
+                bool built = false;
+                const int r = pool.ensure(e, &row, /*wait=*/false, &built);
+                if (r != (int) fnx::l3::OK) { ++refused; continue; }
+                if (built) ++misses;   // a row the pool had to read itself: the wait_l3 cost, exactly once per row
+                pool.release(e, /*keep=*/true);
+            }
+    }
+    check(refused == 0, "the first decode's 50 windows asked " + std::to_string(hot) + " rows on each card and nothing"
+                        " was refused (refused " + std::to_string(refused) + ")");
+    check(misses == 0, "and every one of those asks was answered from the bytes the pass was already holding (misses " +
+                           std::to_string(misses) + ")");
+    check(ctx0.builds.load() == 0 && ctx1.builds.load() == 0,
+          "the pool's Source is still uncalled after the decode: 100 windows x " + std::to_string(hot) +
+              " rows cost not one file read");
+    check(card0.stats().dropped == 0 && card1.stats().dropped == 0, "and the decode evicted nothing either");
+    check(card0.stats().pinned_rows == 0 && card1.stats().pinned_rows == 0, "every reference came back");
+
+    std::free(line[0]);
+    std::free(line[1]);
+}
+
+// ---------------------------------------------------------------- G3: one calibration for four machines
+//
+// Column 3's two numbers: how much of a box the cold pools may take (the page-cache reservation), and how much of a
+// CPU set the barrier workers may live on (the I/O / reclaim reservation). Both are asked for four boxes and this
+// machine's 32 logical CPUs, and both answers must come from production code.
+void g3_the_box_calibration() {
+    struct Want {
+        const char* name;
+        double total, avail, self, cgroup, cap, tok, ple;
+        int ncard;
+        double l3_min, l3_max, left_min;
+    };
+    const Want boxes[] = {
+        // the measured box: the pool lands at room - lock - anon - keep = about 8.9 GiB and leaves 10.5 of cache
+        {"A 61 GiB RAM / 56 GiB cap / PLE / 2 cards", 61.0, 18.4, 36.0, 56.0, 56.0, TOK_MIB, PLE_MIB, 2, 8.0, 11.0, 10.0},
+        // the big box: the pool goes to its own ceiling (30 % of the box, capped at 24) and the cache is not tight
+        {"B 128 GiB RAM / 112 GiB cap / PLE / 2 cards", 128.0, 120.0, 4.0, 112.0, 112.0, TOK_MIB, PLE_MIB, 2, 20.0, 24.5, 20.0},
+        // the small box, no PLE: the box's own 30 % ceiling is the answer, and the tables still lock
+        {"C 32 GiB RAM / 28 GiB cap / no PLE / 1 card", 32.0, 28.0, 2.0, 28.0, 28.0, TOK_MIB, 0.0, 1, 6.0, 9.0, 8.0},
+        // a single 24 GB GPU box, no PLE: the pool has room to grow and the cache keeps its reservation
+        {"D 64 GiB RAM / 56 GiB cap / no PLE / 1 card", 64.0, 58.0, 3.0, 56.0, 56.0, TOK_MIB, 0.0, 1, 12.0, 17.5, 15.0},
+    };
+    for (const Want& b : boxes) {
+        fnx::mem::MemSnap mem;
+        mem.mem_total_gib = b.total;
+        mem.mem_avail_gib = b.avail;
+        mem.self_nonreclaimable_gib = b.self;
+        mem.cgroup_mem_max_gib = b.cgroup;
+        fnx::mem::ModelSnap mdl;
+        mdl.tok_embd_gib = b.tok / 1024.0;
+        mdl.ple_gib = b.ple / 1024.0;
+        mdl.ncard = b.ncard;
+        fnx::mem::PlanEnv env;
+        env.cap_gib = b.cap;
+        const fnx::mem::Plan p = fnx::mem::plan(mem, mdl, env);
+        check(p.known && !p.refused, std::string(b.name) + ": the plan answers and fits");
+        std::printf("    G3 %s: lock %.2f l3 %.2f total (%.2f/card) anon %.1f left %.2f%s\n", b.name, p.mlock,
+                    p.l3_total, p.l3_per_card, p.anon, p.left, p.l3_grew ? " grew-with-room" : "");
+        check(p.l3_total >= b.l3_min && p.l3_total <= b.l3_max,
+              std::string(b.name) + ": the pool lands in its band [" + std::to_string(b.l3_min) + ", " +
+                  std::to_string(b.l3_max) + "] (it answered " + std::to_string(p.l3_total) + ")");
+        check(p.left >= b.left_min,
+              std::string(b.name) + ": at least " + std::to_string(b.left_min) + " GiB of page cache is left (it left " +
+                  std::to_string(p.left) + ")");
+        const long long cap_mib = fnx::mem::plan_l3_cap_mib(p);
+        check(cap_mib >= 1024, std::string(b.name) + ": FNX_L3_CAP_MIB in MiB per card is " +
+                                   std::to_string(cap_mib) + ", a GiB-scale number");
+        const fnx::seat::ColdPoolSizing sz = fnx::seat::cold_pool_sizing(cap_mib, NL, ROWB);
+        check(!sz.too_small && !sz.no_pool, std::string(b.name) + ": " + std::to_string(sz.pools * b.ncard) +
+                                                " pools seat a row on this bound");
+    }
+
+    // the CPU share, for four machines and one and two cards
+    struct CpuWant {
+        long long logical;
+        int ncard;
+        int want_pct_min, want_pct_max, want_workers_min;
+    };
+    const CpuWant cpus[] = {
+        {32, 2, 70, 80, 18},   // the measured box: 75 % / 20 workers is the arm that measured ring_ffn 1.08 ms
+        {16, 2, 55, 70, 6},
+        {64, 2, 76, 86, 40},
+        {8, 2, 50, 55, 1},     // a small box lands on the 50 % floor it has always had
+        {32, 1, 76, 86, 20},
+    };
+    for (const CpuWant& c : cpus) {
+        const fnx::mem::CpuShare sh = fnx::mem::plan_cpu_share(c.logical, c.ncard);
+        std::printf("    G3 cpu: %lld logical / %d card -> %d%% (allowed %lld, workers %d, reserve %lld)\n", c.logical,
+                    c.ncard, sh.pct, sh.allowed, sh.workers, sh.reserve);
+        check(sh.pct >= c.want_pct_min && sh.pct <= c.want_pct_max,
+              "CPU_PCT=auto for " + std::to_string(c.logical) + " CPUs and " + std::to_string(c.ncard) +
+                  " cards lands in [" + std::to_string(c.want_pct_min) + ", " + std::to_string(c.want_pct_max) +
+                  "] (it answered " + std::to_string(sh.pct) + ")");
+        check(sh.workers >= c.want_workers_min, "and the worker count leaves the barrier room to breathe (" +
+                                                    std::to_string(sh.workers) + ")");
+        check(sh.pct >= 50 && sh.pct <= 95, "and never leaves the 50..95 % band the launcher has always clamped to");
+        check(!fnx::mem::plan_cpu_line(c.logical, c.ncard).empty(), "the boot can print the arithmetic");
+    }
+    // the measured box, in the two forms the launcher and the engine must agree on
+    check(fnx::mem::plan_cpu_pct(32, 2) == 75, "this machine: CPU_PCT=auto answers 75, the measured arm");
+}
+
+// ---------------------------------------------------------------- G4: another GPU, and a short probe inside a long session
+void g4_another_gpus_reserve() {
+    const double totals[] = {8.0, 12.0, 16.0, 24.0};
+    const double externals[] = {0.0, 1.5, 6.0};
+    for (double t : totals) {
+        for (double x : externals) {
+            const fnx::l2res::Decision d = fnx::l2res::decide(t, x, 0.0);
+            std::printf("    G4 reserve: %.0f GiB card, %.1f GiB held outside -> %.2f GiB kept (driver %s%s)\n", t, x,
+                        d.gib, d.driver, d.external_over_ceiling ? ", over the ceiling" : "");
+            check(d.gib >= 0.5, "never less than the floor the driver can survive");
+            check(d.gib <= 0.25 * t + 1e-9, "never more than a quarter of the card when nobody named a number");
+            check(d.gib >= x - 1e-9 || d.external_over_ceiling,
+                  "an external floor is honoured, or said to be over the ceiling");
+            check(d.gib >= 1.0 - 1e-9 || t < 10.0, "the 1 GiB desktop floor holds on any card that can pay it");
+            // the invariant every allocation on this card keeps: free_after >= reserve
+            const unsigned long long gib_b = 1024ull << 20;
+            const unsigned long long free_b = (unsigned long long) (t * 0.6) * gib_b;   // what the boot has left
+            const unsigned long long ask_b = free_b - (unsigned long long) (d.gib * (double) gib_b);
+            check(fnx::l2res::fits(free_b, ask_b, d.gib), "the envelope the tier may ask for keeps the reservation");
+            check(!fnx::l2res::fits(free_b, ask_b + gib_b, d.gib),
+                  "and one GiB more than that is refused rather than tried");
+        }
+    }
+    // an operator's own number is never clamped below itself, and the line says which input won
+    const fnx::l2res::Decision named = fnx::l2res::decide(8.0, 0.0, 6.0);
+    check(named.gib >= 6.0 - 1e-9, "FNX_L2_RESERVE_GIB=6 on an 8 GiB card keeps 6 (it answered " +
+                                       std::to_string(named.gib) + ")");
+    check(!fnx::l2res::line(12.0, 1.5, 0.0).empty(), "and the boot prints the number with its driver");
+    check(fnx::l2res::gib_from_mib(1536) == 1.5, "the growth loop's 1,536 MiB floor is 1.5 GiB, exactly -- the number"
+                                                 " scripts/prod_8010_ctl.sh derives FNX_L2_EXTERNAL_RESERVE_GIB from");
+}
+
+// The picks scale the REAL box runs on (review 2). A look's counter sums the cards'
+// [decode|prompt][NL][NEXP] table (l2_offload.cu:3852-3856), so one routed row is TOPK x NL picks -- on this
+// 48-layer / top-10 build x480. That is the difference between a rule that runs and a rule that is dead code:
+//
+//     70 tokens, alone            70 x 480        =    33,600 picks
+//     short-warm (70 + 320 gen)   the v3 short arm =   221,000 picks  -> "249 pairs" was traded HERE
+//     long-A-cold (17,445 + 240)  the v3 long arm  = 8,451,000 picks  -> the trade the tier actually wants
+//   (logs/tmp/s8z_gen_m1m2_live_ab_v3.txt:145 ":swap: 249 pairs ... +14142 picks est (10.1% -> 16.5%)" after the
+//    70-token prompt at :133, and the long arm's :263-:302 block)
+//
+// The first draft divided by FNX_L2_DYN_MIN_PICKS = 16,384, and every one of those three was already past it, so
+// evidence was 1.0 for any turn above 35 tokens and the ask stayed at 256 pairs -- the 249-pair re-lay that cost the
+// next long Codex turn its L2 hit share is exactly what that dead rule bought. The basis is now
+// FNX_L2_DYN_SHAPE_REF_TOKENS (2,048 rows) x TOPK x NL = 983,040 picks here, and whatever it is on a 32-layer /
+// top-6 model, which is the property the block below grades.
+void g4_a_short_probe_inside_a_long_session() {
+    const std::size_t named = 256;   // FNX_L2_DYN_N, the grow default of the v3 run
+    check(fnx::l2dyn::shape_ref_tokens() == 2048,
+          "the reference turn is the engine's own 2,048 rows while nobody names one (it answered " +
+              std::to_string(fnx::l2dyn::shape_ref_tokens()) + ")");
+    const unsigned long long basis = fnx::l2dyn::ref_picks(fnx::l2dyn::shape_ref_tokens(), TOPK, NL);
+    check(basis == 983040ull, "on 48 layers x top-10 that is 983,040 picks -- the 16,384-pick floor the first draft"
+                              " divided by is 60 times smaller, which is why that rule was dead (basis answered " +
+                                  std::to_string(basis) + ")");
+
+    // ---- the three real windows, at their measured pick counts
+    const unsigned long long p_70 = 33600ull, p_short_warm = 221000ull, p_long_a = 8451000ull;
+    const std::size_t a70 = fnx::l2dyn::pairs_ask(true, named, p_70, basis);
+    const std::size_t a_sw = fnx::l2dyn::pairs_ask(true, named, p_short_warm, basis);
+    const std::size_t a_la = fnx::l2dyn::pairs_ask(true, named, p_long_a, basis);
+    std::printf("    G4 dyn (measured scale: basis %llu picks = one 2,048-row turn): 70 tok %llu -> %zu pairs,"
+                " short-warm %llu -> %zu, long-A-cold %llu -> %zu of %zu\n",
+                basis, p_70, a70, p_short_warm, a_sw, p_long_a, a_la, named);
+    check(a70 >= 1 && a70 <= 32, "a 70-token probe (33,600 picks = 3.4 % of a long turn) asks at most the 32-pair band,"
+                                 " not the 249 pairs the v3 run traded (it asks " + std::to_string(a70) + ")");
+    check(a_sw >= 1 && a_sw <= named / 4, "the short-warm window (221,000 picks = 22.5 %) stays at or under DYN_N/4 ="
+                                          " 64 pairs (it asks " + std::to_string(a_sw) + ")");
+    check(a_la == named, "long-A-cold's 8,451,000 picks is full evidence and trades the named 256 pairs exactly, which"
+                         " is the pre-M3 answer bit for bit (it asks " + std::to_string(a_la) + ")");
+
+    // the boundary the ratio turns on, and the rows either side of it
+    check(fnx::l2dyn::pairs_ask(true, named, basis, basis) == named,
+          "a turn of exactly the reference length is full evidence, so a normal long Codex turn is untouched");
+    const std::size_t just_under = fnx::l2dyn::pairs_ask(true, named, basis - 1, basis);
+    check(just_under < named && just_under + 3 >= named, "one row under the reference is a hair under full, not a cliff");
+
+    // ---- another model answers its own scale from the same word (32 layers x top-6 = x192)
+    const int NL_B = 32, TOPK_B = 6;
+    const unsigned long long basis_b = fnx::l2dyn::ref_picks(fnx::l2dyn::shape_ref_tokens(), TOPK_B, NL_B);
+    check(basis_b == 393216ull, "the same 2,048-row reference on 32 layers x top-6 is 393,216 picks (it answered " +
+                                    std::to_string(basis_b) + ")");
+    const std::size_t b70 = fnx::l2dyn::pairs_ask(true, named, 70ull * (unsigned long long) TOPK_B * (unsigned long long) NL_B, basis_b);
+    check(b70 == a70, "70 tokens answers the SAME ask on a 32-layer / top-6 model as on this 48-layer / top-10 one --"
+                      " the token count carries the meaning, the picks are arithmetic (A " + std::to_string(a70) +
+                          ", B " + std::to_string(b70) + ")");
+    check(fnx::l2dyn::pairs_ask(true, named, 2048ull * (unsigned long long) TOPK_B * (unsigned long long) NL_B, basis_b) ==
+              named,
+          "and a 2,048-row turn on that model is full evidence too");
+    // the same PICK count is judged against each model's own reference, which is why picks are not hardcoded
+    const std::size_t same_picks_a = fnx::l2dyn::pairs_ask(true, named, 100000ull, basis);
+    const std::size_t same_picks_b = fnx::l2dyn::pairs_ask(true, named, 100000ull, basis_b);
+    check(same_picks_b > same_picks_a, "100,000 picks is more of a small model's turn than of a big one (A " +
+                                           std::to_string(same_picks_a) + " pairs, B " + std::to_string(same_picks_b) + ")");
+
+    // ---- the cover-gain guard, at the measured scale
+    check(fnx::l2dyn::gain_ok(true, p_short_warm, 14142ull, fnx::l2dyn::kMinCoverGainPt),
+          "the trade the run measured (+14,142 picks of 221,000 = 6.4 pt of cover) is far over the 0.5 pt floor");
+    check(!fnx::l2dyn::gain_ok(true, p_70, 24ull, fnx::l2dyn::kMinCoverGainPt),
+          "a short look whose whole trade is 24 picks of 33,600 (0.07 pt) stands down -- on the real scale, not on the"
+          " 690-pick fixture the first draft graded");
+    check(fnx::l2dyn::gain_ok(true, p_70, 200ull, fnx::l2dyn::kMinCoverGainPt),
+          "and a short look that really would move 200 picks of 33,600 (0.60 pt) goes");
+
+    // ---- the retreat: SHAPE=0 answers what the build before Step 8z M3 answered, on every input
+    for (unsigned long long x : {p_70, p_short_warm, p_long_a, basis, basis - 1, 13440ull, 100000ull}) {
+        check(fnx::l2dyn::pairs_ask(false, named, x, basis) == named,
+              "FNX_L2_DYN_SHAPE=0 keeps the full ask at " + std::to_string(x) + " picks");
+        check(fnx::l2dyn::gain_ok(false, x, 0, fnx::l2dyn::kMinCoverGainPt), "and no stand-down at all");
+    }
+    // an unbounded ask (FNX_L2_DYN_N=0) stays unbounded: the clamp shapes a number, it does not invent one
+    check(fnx::l2dyn::pairs_ask(true, 0, p_70, basis) == 0, "an unbounded ask is not silently bounded");
+    // a model the ratio cannot price (no MoE, top-k 0) is left alone rather than shaped down to one pair
+    check(fnx::l2dyn::ref_picks(fnx::l2dyn::shape_ref_tokens(), 0, NL) == 0,
+          "a model with no routed experts has no basis to divide by");
+    check(fnx::l2dyn::pairs_ask(true, named, 1ull, 0) == named, "and no basis means no ratio, so the ask is untouched");
+    const std::string shaped = fnx::l2dyn::shape_line(p_short_warm, basis, named, a_sw);
+    check(!shaped.empty() && shaped.find("983040") != std::string::npos,
+          "the boot prints the basis it traded on, so a reader can check the ratio without opening the source");
+}
+
 // ---------------------------------------------------------------- phase 6: classic, untouched
 //
 // classic never reaches a cold pool, a stage cut or the gate. What a desk CAN prove is that every shared function
@@ -771,6 +1518,29 @@ void phase_6_classic_moves_nothing() {
     check(fnx::seat::clamp_seat_slack(0) == 0 && fnx::seat::clamp_seat_slack(-3) == 0 &&
               fnx::seat::clamp_seat_slack(64) == 64 && fnx::seat::clamp_seat_slack(9999) == 64,
           "the slack knob stays clamped to 0..64 whatever it is handed");
+
+    // ---- M3 review 3: FNX_L2_DYN_SHAPE's default is the BOOT, not a constant. This desk process runs with
+    // FNX_ZERO_BOOT unset, which is precisely what a stripped environment is after `switch classic` or the automatic
+    // fallback (scripts/prod_8010_ctl.sh's CLASSIC_STRIP removes FNX_L2_DYN_SHAPE along with the rest of GROW_KNOBS).
+    // A classic run must therefore trade what every build before Step 8z M3 traded, with no ratio and no stand-down.
+    check(!fnx::zero_boot(), "this desk process is a classic boot: FNX_ZERO_BOOT is unset in its environment");
+    check(!fnx::l2dyn::shape_on(), "FNX_L2_DYN_SHAPE unset answers OFF for classic, not ON");
+    const unsigned long long classic_basis = fnx::l2dyn::ref_picks(fnx::l2dyn::shape_ref_tokens(), TOPK, NL);
+    for (unsigned long long picks : {33600ull, 221000ull, 8451000ull})
+        check(fnx::l2dyn::pairs_ask(fnx::l2dyn::shape_on(), 256, picks, classic_basis) == 256,
+              "a classic look of " + std::to_string(picks) + " picks still trades the whole 256-pair ask");
+    check(fnx::l2dyn::gain_ok(fnx::l2dyn::shape_on(), 33600ull, 0, fnx::l2dyn::kMinCoverGainPt),
+          "and a classic look is never stood down for want of cover");
+
+    // ---- M3 review 4: FNX_L2_RESERVE_GIB's three states, and classic's promise in one of them.
+    check(fnx::l2res::named_gib() == fnx::l2res::kClassicDefaultGib,
+          "FNX_L2_RESERVE_GIB unset still reads 2.0, the number l2_offload.cu:2278 / :2445 have always read");
+    check(fnx::l2res::resolve(fnx::l2res::kClassicDefaultGib, 12.0, 1.5) == 2.0,
+          "classic with the unset default keeps exactly 2.0 GiB on a 12 GiB card -- the formula never touches it");
+    check(fnx::l2res::resolve(6.0, 12.0, 1.5) == 6.0, "classic keeps an operator's own number too, whole");
+    check(fnx::l2res::word_is_auto("auto") && fnx::l2res::word_is_auto("AUTO"), "\"auto\" is the word, in either case");
+    check(!fnx::l2res::word_is_auto("auto2") && !fnx::l2res::word_is_auto("0"),
+          "and 0 is not a spelling of auto -- an operator's 0 stays an operator's 0");
 }
 
 }  // namespace
@@ -868,11 +1638,44 @@ void check_env_mode() {
                                                    whole_env("FNX_ZERO_BOOT_HYDRATE_ROWS", 64))
                           : 0;
 
+    // ---- Step 8z M3's four figures, from the production functions and nothing else: how much of a CPU the workers
+    //      may live on, what the tier has to leave free on a card of a given size, how big one re-lay may be for the
+    //      evidence one look has, and whether the two pool doors are open. The contract test hands each one the same
+    //      environment the launcher resolved and compares the answer with the launcher's own line.
+    const long long sim_cpus = (long long) sim_num("S8Z_SIM_LOGICAL_CPUS", 0.0);
+    const long long logical_cpus =
+        sim_cpus > 0 ? sim_cpus : (long long) fnx::env_int("S8Z_HOST_LOGICAL_CPUS", (long long) std::thread::hardware_concurrency());
+    const fnx::mem::CpuShare share = fnx::mem::plan_cpu_share(logical_cpus, ncard);
+    const double gpu_total = sim_num("S8Z_SIM_GPU_TOTAL_GIB", 12.0);
+    const double ext_reserve = fnx::l2res::external_gib();
+    // review 4: the three states, read by the production reader. "auto" answers kNoNumber (-1), which the contract
+    // test checks against l2_reserve_state=auto rather than by guessing from a 0 it used to have to mean two things.
+    const double named_reserve = fnx::l2res::named_gib();
+    const bool classic_keeps = (named_reserve != fnx::l2res::kNoNumber) && !zb;
+    const fnx::l2res::Decision res =
+        fnx::l2res::decide(gpu_total, ext_reserve, named_reserve == fnx::l2res::kNoNumber ? 0.0 : named_reserve);
+    const double kept_reserve = fnx::l2res::resolve(named_reserve, gpu_total, ext_reserve);
+    const std::size_t dyn_named = fnx::l2::dyn_swap_n() > 0 ? (std::size_t) fnx::l2::dyn_swap_n() : 0;
+    // the floor that decides whether a look is worth trading at all, and the BASIS that decides how big it may be --
+    // review 2 moved the second one to ref_tokens x TOPK x NL, which is what a look's counter actually counts
+    const unsigned long long dyn_floor =
+        fnx::l2::dyn_min_picks() > 0 ? (unsigned long long) fnx::l2::dyn_min_picks() : 0;
+    const long long dyn_ref_tokens = fnx::l2dyn::shape_ref_tokens();
+    const unsigned long long dyn_basis = fnx::l2dyn::ref_picks(dyn_ref_tokens, TOPK, NL);
+    const unsigned long long dyn_picks = (unsigned long long) sim_num("S8Z_SIM_DYN_PICKS", 174450.0);
+    const std::size_t dyn_pairs = fnx::l2dyn::pairs_ask(fnx::l2dyn::shape_on(), dyn_named, dyn_picks, dyn_basis);
+
     std::printf("S8ZENV zero_boot=%d pf_direct=%d cut_host=%d fill_scratch=%lld fill_scratch_mib=%lld fill_slots=%d"
                 " gate_mode=%s gate_rows=%d gate_frozen=%d p_cold=%.4f l3_cap_named=%s l3_per_card_mib=%lld"
                 " l3_total_mib=%llu pools=%d pool_bytes=%llu pool_too_small=%d pool_no_pool=%d tables_gib=%.4f"
                 " lock_gib=%.4f mlock_cap=%s cpu_pct=%s mem_cap_gib=%s ncard=%d hard_gib=%.4f room_gib=%.4f"
-                " need_gib=%.4f others_gib=%.4f self_gib=%.4f plan_ok=%d plan_refused=%d\n",
+                " need_gib=%.4f others_gib=%.4f self_gib=%.4f plan_ok=%d plan_refused=%d"
+                " auto_cpu_logical=%lld auto_cpu_pct=%d auto_cpu_workers=%d l2_gpu_total_gib=%.4f"
+                " l2_external_reserve_gib=%.4f l2_named_reserve_gib=%.4f l2_reserve_state=%s l2_reserve_gib=%.4f"
+                " l2_reserve_over_ceiling=%d"
+                " dyn_shape=%d dyn_named_pairs=%zu dyn_floor_picks=%llu dyn_ref_tokens=%lld dyn_ref_picks=%llu"
+                " dyn_picks=%llu dyn_pairs=%zu"
+                " zb_pf_seed=%d l3_drop_promoted=%d\n",
                 zb ? 1 : 0, fnx::seat::zb_pf_direct() ? 1 : 0, fnx::seat::zb_pf_cut_host() ? 1 : 0, scratch_on,
                 scratch_mib, slots, gate_mode, gate.rows, gate.frozen ? 1 : 0, p_cold, raw_env("FNX_L3_CAP_MIB"),
                 cap_mib, cap_mib * (unsigned long long) plan.ncard, sizing.pools * plan.ncard, sizing.cap_bytes,
@@ -880,7 +1683,12 @@ void check_env_mode() {
                 raw_env("STRATA_TP_MLOCK_MAX_GIB"),
                 *raw_env("FNX_CPU_PCT") ? raw_env("FNX_CPU_PCT") : raw_env("STRATA_TP_CPU_PCT"),
                 raw_env("STRATA_TP_MEM_CAP_GIB"), plan.ncard, plan.hard, plan.room, plan.need, plan.others, plan.self,
-                plan.known && !plan.refused ? 1 : 0, plan.refused ? 1 : 0);
+                plan.known && !plan.refused ? 1 : 0, plan.refused ? 1 : 0,
+                logical_cpus, share.pct, share.workers, gpu_total, ext_reserve, named_reserve,
+                classic_keeps ? "classic-keeps-number" : fnx::l2res::named_word(named_reserve), kept_reserve,
+                (classic_keeps ? false : res.external_over_ceiling) ? 1 : 0, fnx::l2dyn::shape_on() ? 1 : 0, dyn_named,
+                dyn_floor, dyn_ref_tokens, dyn_basis, dyn_picks, dyn_pairs, fnx::seat::zb_pf_seed() ? 1 : 0,
+                fnx::seat::l3_drop_promoted() ? 1 : 0);
     std::printf("S8ZPLAN %s\n", fnx::mem::plan_line(plan).c_str());
     if (cfg.mode == fnx::l2pf::kGateAuto && !gate.frozen) std::printf("S8ZGATE %s\n", fnx::l2pf::wait_line(cfg, p_cold).c_str());
 }
@@ -915,6 +1723,20 @@ int main(int argc, char** argv) {
     verdict("phase 5  the short bypass: 108 and 512 rows cut into the host seats production computes");
     phase_6_classic_moves_nothing();
     verdict("phase 6  classic: every shared function answers as it did before");
+    g1_the_short_pass_cut_and_its_bounds();
+    verdict("phase 7  G1  the short pass's cut: rows, bytes, seats and the file's own values");
+    g2_seed_a_pool_a_decode_can_live_on();
+    verdict("phase 8  G2  empty pool -> seed_if_room -> 50 decode windows, dropped 0 and no second read");
+    g2_concurrent_seed_pin_drop();
+    verdict("phase 9  G2  seed / try_pin / ensure / drop_if_unpinned under four readers (TSan's subject)");
+    g2_the_tiers_own_fill_seeds_the_pools();
+    verdict("phase 10 G2-long  the tier's 6,144-row stream plants both cards' pools, and the first decode is answered");
+    g3_the_box_calibration();
+    verdict("phase 11 G3  pool bound and CPU share, calibrated for four boxes and this one");
+    g4_another_gpus_reserve();
+    verdict("phase 12 G4  8 / 12 / 16 / 24 GiB tier cards, and the growth loop's own free floor");
+    g4_a_short_probe_inside_a_long_session();
+    verdict("phase 13 G4  the re-lay at the real picks scale: 33,600 / 221,000 / 8,451,000, and the retreat");
 
     std::printf("lifecycle_sim_test: %s (%d failures)\n", fails ? "FAIL" : "ok", fails);
     return fails ? 1 : 0;

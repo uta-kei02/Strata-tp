@@ -79093,6 +79093,54 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_TP_MLOCK_MAX_GIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/tpopt/tp_opt.hpp",
+     "line": 805,
+     "backend": "cuda-hip",
+     "fn": "plan_env_num"
+    },
+    {
+     "file": "engine/src/split/tools/generalized_m2_test.cpp",
+     "line": 446,
+     "backend": "cuda-hip",
+     "fn": "plan_env_num"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "plan_env_num(\"STRATA_TP_MLOCK_MAX_GIB\", \"FNX_MLOCK_MAX_GIB\", -1.0)",
+   "engine_sets": [
+    {
+     "file": "engine/src/split/tools/generalized_m2_test.cpp",
+     "line": 444
+    },
+    {
+     "file": "engine/src/split/tools/generalized_m2_test.cpp",
+     "line": 448
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "",
+   "note": "Step 8z generalized M2: the operator's ceiling on what the boot may page-lock, in GiB, for the host-RAM planner (auto = the planner answers from tok_embd + PLE, the cgroup ceiling and MemAvailable; a number is that ceiling). engine/src/tpopt/tp_opt.hpp:805 reads it beside the short spelling FNX_MLOCK_MAX_GIB, and scripts/prod_8010_ctl.sh passes it fail-closed and CLASSIC_STRIP removes it for classic, so a classic boot never sees it. Registered from the tools/settings_register.py scan after M2 added the reader; the git-history fields are filled by the next full run of that tool.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_TP_VRAM_PCT",
    "backends": [
     "cuda-hip"

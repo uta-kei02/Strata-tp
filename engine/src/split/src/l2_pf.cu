@@ -6,7 +6,8 @@
 #include "l2_offload.hpp"
 #include "model.hpp"
 #include "kernels.hpp"
-#include "zero_boot.hpp"   // FNX_ZERO_BOOT: a streamed expert with no page-locked copy is cut out of the file
+#include "zero_boot.hpp"
+#include "l2_reserve.hpp"   // Step 8z M3 column 4: one formula for the tier's free-memory reservation   // FNX_ZERO_BOOT: a streamed expert with no page-locked copy is cut out of the file
 #include "load_trace.hpp"   // FNX_LOAD_TRACE: what a slot's file reads actually cost
 #include "expert_fill.hpp"   // ... with the same row layout the loader and l2_banks.cu use
 #include "l2_pf_regions.hpp"   // ... and a layer wider than one streamed slot owns a run of them
@@ -610,7 +611,22 @@ static void split_slots(S& s, size_t need_max) {
     if (s.auto_slots && need_max > cut(want)) {   // the envelope is the narrow thing, not the cut: widen it, carefully
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-            const double r = l2::ctx().reserve_gib > 2.0 ? l2::ctx().reserve_gib : 2.0;
+            // Step 8z M3 column 4: the room the tier must leave is fnx::l2res' answer for THIS card -- the operator's
+            // FNX_L2_RESERVE_GIB, the room somebody OUTSIDE the engine is holding (FNX_L2_EXTERNAL_RESERVE_GIB, which
+            // scripts/prod_8010_ctl.sh sets from GROW_FREE_MIB_FLOOR so the online growth loop's free-MiB floor and the
+            // engine's reservation stop being two different numbers), and 10 % of the card, under a quarter-of-card
+            // ceiling. The hardcoded 2.0 GiB floor this line used to fall back to silently outranked
+            // FNX_L2_RESERVE_GIB, which is one of the reasons the 5070's 1,699 MiB of free VRAM sat unreachable in
+            // logs/tmp/s8z_gen_m1m2_live_ab_v3.txt while the envelope was being widened.
+            //
+            // Review 4: resolve(), not auto_gib(). ctx().reserve_gib is already the number setup() settled on, so this
+            // is the same answer again (idempotent: the formula's answer never exceeds its own ceiling, and an
+            // operator's number never gets clamped below itself); and for a classic run resolve() answers that number
+            // straight, which is the point -- a classic boot never reads FNX_L2_EXTERNAL_RESERVE_GIB, so letting the
+            // formula re-price it here would be a second opinion nobody asked for.
+            const double r = fnx::l2res::resolve(l2::ctx().reserve_gib,
+                                                 (double) total_b / (1024.0 * 1024.0 * 1024.0),
+                                                 fnx::l2res::external_gib());
             const size_t keep = (size_t) (r * 1024.0 * 1024.0 * 1024.0);
             const size_t room = free_b > keep ? free_b - keep : 0;
             const size_t ask = 2 * need_max > s.env_bytes ? 2 * need_max - s.env_bytes : 0;
@@ -2518,6 +2534,13 @@ static bool fill_slot(int q) {
     // The door is FNX_ZB_PF_DIRECT, the same switch the prompt pass retreats behind: at 0 both roads go back to
     // walking every row, and a classic run (FNX_ZERO_BOOT unset) has no geo pieces, so it never comes near here.
     const bool tier_pool = fnx::zero_boot() && any_geo && fnx::seat::zb_pf_direct();
+    // Step 8z M3 column 2 (FNX_ZB_PF_SEED), the tier's half: a piece the bank or the FILE answered below is a row
+    // this card's cold pool may want for the decode, and the bytes are in `room` at the moment the copy is made --
+    // so one memcpy plants it, with no second file read and no eviction (l3_pool.hpp's seed_if_room takes a free
+    // frame or one more chunk inside the bound, and refuses rather than evict). One knob covers both doors this
+    // column opens -- prefill.cu:2131 (the short bypass's card-side cut) and :2856 below (the long stream) -- and
+    // FNX_ZB_PF_SEED=0 closes both, which leaves M2 exactly as the v3 A/B measured it.
+    const bool fill_seed = tier_pool && fnx::seat::zb_pf_seed();
     std::vector<unsigned char> pool_hit;   // one byte per piece of this layer: this slice's row is in its pool now
     std::vector<Piece> need;               // the pieces that still have to walk the model's mapping
     // What the FILE has to answer for this layer, and nothing else. On the pool road a READY row never touches the
@@ -2813,6 +2836,24 @@ static bool fill_slot(int q) {
                     break;
                 }
                 src = room;
+                // Step 8z M3 column 2 (review 1: the LONG stream side, which is where the first decode actually comes
+                // from). A long pass -- do_stream = true, rows >= FNX_L2_PF_MIN_ROWS -- never calls prefill.cu's
+                // card-side cut at all (long-A-cold printed "prefill: cold rows ... 0 MiB"), so a seed hanging only
+                // off prefill.cu:2131 left the pools at "0 ready" for the first decode: the 58.65 ms window and the
+                // 35,520 refused(building) of logs/tmp/s8z_gen_m1m2_live_ab_v3.txt.
+                //
+                // Here the bytes ARE in hand: `room` is the page-locked scratch line this piece was just cut into, by
+                // the bank (:2765 / :2797) or by fill_row (:2769 / :2825) -- a row the POOL answered went
+                // through pool_fill() at :2765 / :2824 and is already sitting in that pool READY, so seed_if_room() reads its state
+                // word and returns SEED_ALREADY at once (l3_pool.hpp:470) without touching a byte. No second file
+                // read is possible: a seed reads nothing, and this piece already made the one read it will make.
+                //
+                // The width is exact and not measured here: the guard that built this piece at :2132-2134 requires
+                // cp->geo.gs + cp->geo.ds == gs + ds, the piece's len IS gs + ds (:2148), and that is the same fact
+                // copy_if_ready() leans on at :2589 (l3_pool.hpp:416-419 refuses any other width). So one buffer, one
+                // length, and the pool's row is this card's slice -- no layout conversion, no extra copy.
+                if (fill_seed && pc.pool && pc.geo && pc.len)
+                    (void) pc.pool->seed_if_room(pc.expert, room, pc.len);
             }
             if (cudaMemcpyAsync(pc.dst, src, pc.len, cudaMemcpyHostToDevice, s.sc) != cudaSuccess) {
                 std::fprintf(stderr, "fnx: l2pf: off: layer %d slot fill failed\n", q);

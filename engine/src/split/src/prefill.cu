@@ -2108,6 +2108,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     (void) cudaGetLastError();   // an unrecorded event (the first layer of a pass) answers at once
                 const double t_st = fnx::load_trace_on() ? fnx::load_ms() : 0.0;
                 std::vector<unsigned char> miss(p.cold[l].size(), 0);
+                // FNX_ZB_PF_SEED (Step 8z M3 column 2): a row this road cut out of the file is a row the DECODE may
+                // want next, and the pass that read it throws the bytes away. Hand the cold pool a copy -- if and only
+                // if it has room for one without asking anybody to give a row back (l3_pool.hpp's seed_if_room: free
+                // frame, or one more chunk inside the bound, never an LRU victim). One memcpy at memory speed, no
+                // second file read, `dropped` untouched, and once the bound is mapped full it costs one atomic load.
+                // Off: the lambda is byte for byte what it was.
+                const bool seed_pool = pl && fnx::seat::zb_pf_seed();
                 auto cut = [&](int a, int b) {
                     for (int x = a; x < b; ++x) {
                         const Pf::Cold& cr = p.cold[l][(size_t) x];
@@ -2116,7 +2123,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                             std::memcpy(cr.gu, row, gs);
                             std::memcpy(cr.dn, row + geo.gs, ds);
                             pl->release(cr.e);   // keep=true: this pass never hands the decode's seat back
-                        } else if (!fnx::expert_fill::fill_row_split(geo, (long long) cr.e, cr.gu, cr.dn))
+                        } else if (fnx::expert_fill::fill_row_split(geo, (long long) cr.e, cr.gu, cr.dn)) {
+                            // the row's two halves are sitting in this pass's stage seats: the pool's row is those same
+                            // two halves back to back (the peek road above copies them out exactly that way), and the
+                            // cold_fit test at the table pass bound this pool's width to gs + ds
+                            if (seed_pool)
+                                pl->seed_if_room(cr.e, cr.gu, gs, cr.dn, ds);
+                        } else
                             miss[(size_t) x] = 1;
                     }
                 };
