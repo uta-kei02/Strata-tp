@@ -246,6 +246,23 @@ A state directory nobody grew yet has no teacher pairs to learn from, so the tur
 drawing prompts of its own - one token of answer, sent after the card is taken, never in the middle of a move -
 unless `images.xmoe_rw_bootstrap_prompts` owns them.
 
+A turn may also land one revised expert on the tier itself, and these are the knobs for it.  `images.xmoe_rw_cow_bake`
+is the switch, off by every spelling; `xmoe_rw_cow_bake_max_seats` (1) is how many `(layer, expert)` seats one turn
+may rewrite, and `xmoe_rw_cow_bake_cos_min` (0.90) the reconstruction cosine a packed row must clear before the
+engine is ever asked to hold it.  Two places have to be named, because guessing either one lands a row in a codebook
+the card does not have: `xmoe_rw_strata_tools_dir`, where this repo's own `tools/` sits and the desk packer
+`l3_cow_pack.py` runs from, and `xmoe_rw_cow_bake_ledger`, the `packs/<kind>/native_experts.txt` that is the only
+record of each layer's real `gu_type` / `dn_type` - a layer whose `ffn_down_exps` is `Q2_0` has no seat the loader
+can cut by 32-value blocks, and is skipped in that loader's own words.  `xmoe_rw_distill_lock_path` names the growth
+loop's `loop.lock`, so a bake and the 30-minute idle loop never rewrite the tier at once: a loop that is holding it
+costs the turn its bake, never its picture.  All of them reach the worker as `XMOE_RW_<NAME>`, and every one is read
+strictly after the banks came home - the bake writes only in the window that
+`images.xmoe_rw_promote_mode: "empty"` opens, because the engine takes a copy-on-write revision on a quiet boundary
+and nowhere else: `POST /v1/l3/cow` answers 409 while a bank is still leased out, and says it pins no revised rows
+when the engine runs with `FNX_L3_COW_MIB=0`.  A `restore` handback therefore declines to bake at all - those seats
+are already full of the bytes that were borrowed - and a seat that did land can be handed back through the same door
+(`action=revert row="card:layer:expert"`), which is what a walk that ships some other payload owes the model.
+
 The answer's `strata_image` says how the picture grew: `synthesis_mode` (`bootstrap`, `evolve` or
 `direct_clip_free`), `clip_skipped`, `teacher_blend`, `eval_cos`, `rw_version`, `cold_slots_used`, the three stage
 timings and `overlapped_with_think`. The page prints them as one line of text under the picture

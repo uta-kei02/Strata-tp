@@ -2642,7 +2642,18 @@ def restore_session(svc) -> None:
 # Both spellings stay the config's own ("xmoe_rw_dir"), because that is what a settings file and an error message
 # talk about; the short name is what jit_worker_path / jit_python / jit_env read, so one place maps one to the other.
 JIT_PATH_KEYS = (("dir", "xmoe_rw_dir", "XMOE_RW_DIR"), ("python", "xmoe_rw_python", "XMOE_RW_PYTHON"),
-                 ("state_dir", "xmoe_rw_state_dir", "XMOE_RW_STATE_DIR"))
+                 ("state_dir", "xmoe_rw_state_dir", "XMOE_RW_STATE_DIR"),
+                 # Phase O3-A: two more places a synthesis turn may be pointed at, both optional.  "strata_tools_dir"
+                 # is where this repo's own tools/ sits (the desk packer xmoe_rw calls to bake a revised expert row);
+                 # "distill_lock_path" is the growth loop's lock, which a bake shares with the 30-minute loop so the
+                 # two never write the tier at once.  Unset in both cases is the old turn: no path, no lock, no bake.
+                 ("strata_tools_dir", "xmoe_rw_strata_tools_dir", "XMOE_RW_STRATA_TOOLS_DIR"),
+                 # "cow_bake_ledger" is the packer's own ledger (packs/<kind>/native_experts.txt), the only source of
+                 # each layer's real gu_type / dn_type.  Unnamed, the bake refuses to guess a codebook and skips --
+                 # so a settings file that turns the bake on without naming a ledger gets an honest skip, not a row
+                 # packed in a type the card does not have (xmoe_rw/cow_bake.py:native_row_types).
+                 ("cow_bake_ledger", "xmoe_rw_cow_bake_ledger", "XMOE_RW_COW_BAKE_LEDGER"),
+                 ("distill_lock_path", "xmoe_rw_distill_lock_path", "XMOE_RW_DISTILL_LOCK_PATH"))
 # The xmoe_rw that ships inside this repo: a bundled install keeps the checkout next to terminal/, so one clone
 # answers a synthesis turn with no path written anywhere.  "auto" - in the config or in XMOE_RW_DIR - is the only
 # word that means this; silence and every other string are taken exactly as they were before.
@@ -2990,6 +3001,17 @@ def jit_settings(cfg: dict) -> dict:
     # an int belongs (the worker's own kind check would refuse it, and the refusal would name the worker).
     cap = _jit_num(cfg, "xmoe_rw_post_chapter_max_steps", None, env="XMOE_RW_POST_CHAPTER_MAX_STEPS")
     s["post_chapter_max_steps"] = int(cap) if cap is not None else None
+    # Phase O3-A: the copy-on-write bake, off by every spelling.  "xmoe_rw_cow_bake" is the switch;
+    # "xmoe_rw_cow_bake_max_seats" how many seats one turn may rewrite (a seat is a pinned host pair and a write on
+    # the engine's quiet boundary, so a first live connection asks for the fewest that proves the path);
+    # "xmoe_rw_cow_bake_cos_min" is the reconstruction floor a packed row has to clear before the tier is asked to
+    # hold it.  Read with no default of their own, like the four progressive numbers above: absent here means absent
+    # on the wire, which means xmoe_rw's documented answers (off, 1 seat, 0.90) - and an unset settings file never
+    # reaches the shelf at all.
+    s["cow_bake"] = _jit_tri(cfg, "xmoe_rw_cow_bake", "XMOE_RW_COW_BAKE")
+    seats = _jit_num(cfg, "xmoe_rw_cow_bake_max_seats", None, env="XMOE_RW_COW_BAKE_MAX_SEATS")
+    s["cow_bake_max_seats"] = int(seats) if seats is not None else None
+    s["cow_bake_cos_min"] = _jit_num(cfg, "xmoe_rw_cow_bake_cos_min", None, env="XMOE_RW_COW_BAKE_COS_MIN")
     return s
 
 
@@ -3119,6 +3141,26 @@ def jit_env(cfg: dict, s: dict) -> dict:
             env[name] = f"{float(number):g}"
     if s.get("post_chapter_max_steps") is not None:
         env["XMOE_RW_POST_CHAPTER_MAX_STEPS"] = "%d" % int(s["post_chapter_max_steps"])
+    # Phase O3-A: the copy-on-write bake, under the very names xmoe_rw/cow_bake.py reads when its own config says
+    # nothing.  Unset is not "off said out loud" -- it is the key never being written at all, so a worker started on
+    # a box that has never heard of the shelf keeps its own answer (off) and every byte of the turn it ran before.
+    # The two paths ride the same rule: named in the settings file they reach the worker as the environment names it
+    # reads, unnamed the packer has no tools directory to look in and the growth loop's lock stays unshared.
+    bake = s.get("cow_bake")
+    if bake is not None:
+        env["XMOE_RW_COW_BAKE"] = "1" if bake else "0"
+    for name, key in (("XMOE_RW_STRATA_TOOLS_DIR", "strata_tools_dir"),
+                      ("XMOE_RW_COW_BAKE_LEDGER", "cow_bake_ledger"),
+                      ("XMOE_RW_DISTILL_LOCK_PATH", "distill_lock_path")):
+        place = str(s.get(key) or "").strip()
+        if place:
+            env[name] = place
+    seats = s.get("cow_bake_max_seats")
+    if seats is not None:
+        env["XMOE_RW_COW_BAKE_MAX_SEATS"] = "%d" % int(seats)
+    floor = s.get("cow_bake_cos_min")
+    if floor is not None:
+        env["XMOE_RW_COW_BAKE_COS_MIN"] = f"{float(floor):g}"
     return env
 
 
