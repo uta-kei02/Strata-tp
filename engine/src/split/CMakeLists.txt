@@ -271,7 +271,14 @@ if(STRATA_BUILD_TESTS)
   # the packer against a compiler that rounds differently. A source property is per directory scope, so this cannot
   # reach the strata_quant target the engine itself links.
   if(TARGET split_l3_cow_test)
-    target_sources(split_l3_cow_test PRIVATE ${_sp}/../quant/act_ref.cpp)
+    # Phase O2-b grades the mother ship's super-codebook types against an INDEPENDENT decoder too, not only the one
+    # the packer ships with: engine/metal/src/ref_quant.cpp is ggml-quants.c's dequantize_row_iq* transcribed at
+    # 3cf03257, and an encoder checked against its own decoder alone is how a wrong IQ3_XXS grid reads as a plausible
+    # expert. It reads ggml's own headers (engine/third_party/ggml), and it is built with the SAME -ffp-contract as
+    # this unit -- the two decoders are compared bit for bit, so they have to round the same way, while act_ref.cpp
+    # below keeps -ffp-contract=off for its own byte-for-byte claim.
+    target_sources(split_l3_cow_test PRIVATE ${_sp}/../quant/act_ref.cpp ${_sp}/../../metal/src/ref_quant.cpp)
+    target_include_directories(split_l3_cow_test PRIVATE ${_sp}/../../metal/src ${_sp}/../../third_party/ggml)
   endif()
   set_source_files_properties(${_sp}/../quant/act_ref.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
   # the packer: float32 (gate, up, down) in, one TP-sliced native quantized row plus manifest out. The desk tool of

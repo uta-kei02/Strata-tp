@@ -9,13 +9,17 @@
 //
 //   split_l3_cow_pack mode=bake gu_in=2560 ff_width=10240 dn_out=2560 gu_type=20 dn_type=20
 //       ncard=2 experts=1 layer=7 expert=100 gate=<path> up=<path> down=<path> manifest=<path> blob=<path>
+//   the mother ship's own row, card 0 and card 1 half of the FF width each (n_ff 640, so 320 rows apiece):
+//   split_l3_cow_pack mode=bake gu_in=2560 ff_width=640 dn_out=2560 gu_type=22 dn_type=20 ncard=2 experts=1
+//       layer=7 expert=100 gate=<path> up=<path> down=<path> manifest=<path> blob=<path>
 //   (one command line, keys in any order; the words are cut on spaces, so no path may hold one)
 //
 //   mode=bake         gate / up / down are raw little-endian float32: gate and up hold `experts` matrices of
 //                     ff_width rows of gu_in values, down holds `experts` matrices of dn_out rows of ff_width values.
 //   mode=pass_through the same three files, already native blocks of gu_type / dn_type. The slice is then a byte copy
 //                     of the ranges the loader itself cuts -- which is how a row lifted out of another GGUF travels
-//                     without being re-quantized (the i-quant types have no float32 encoder here, by design).
+//                     without being re-quantized (what has no float32 encoder -- Q4_1, Q5_0/1, Q8_1, Q*_K -- arrives
+//                     this way; the mother ship's own IQ3_XXS / IQ3_S / IQ2_S / IQ4_XS have one since Phase O2-b).
 //   mode=verify       manifest=<path> blob=<path> only: re-parse, re-measure every checksum, and say so.
 //
 // FF slices default to `ncard` equal parts cut at a 32-value boundary (card 0 first, exactly as src/model.cpp splits

@@ -2,10 +2,11 @@
 //  alone -- src/l3_cow.hpp's rules, src/expert_fill.hpp's supply, and src/l3_cow_pack.hpp's arithmetic, each one
 //  called through the production header rather than re-enacted here.
 //
-//  Two processes, because FNX_L3_COW_MIB is read ONCE (a knob that changed under a running engine would leave rows
-//  pinned under a ceiling that no longer says anything): main() re-executes this binary twice, once with the knob
-//  unset -- every run that has ever booted -- and once with it on. Each child prints and exits with its own failure
-//  count; the parent adds them up.
+//  Three processes, because FNX_L3_COW_MIB is read ONCE (a knob that changed under a running engine would leave rows
+//  pinned under a ceiling that no longer says anything): main() re-executes this binary three times -- with the knob
+//  unset (every run that has ever booted), with it at 1 MiB (the small fixture), and with it at 4 MiB (the
+//  mother-ship child Phase O2-b added, whose rows are the model's own size). Each child prints and exits with its own
+//  failure count; the parent adds them up.
 //
 //  The OFF child proves the empty case is really empty: no byte allocated, no seat touched, a refused install, and a
 //  host RAM plan whose arithmetic did not move by one bit.
@@ -40,6 +41,9 @@
 #include "../src/l3_cow_pack.hpp"
 #include "strata/artifact/dequant.hpp"
 #include "strata/quant/act.hpp"
+#include "ref_quant.h"
+
+#include <chrono>
 
 static int fails = 0;
 static void check(bool ok, const std::string& m) {
@@ -812,6 +816,487 @@ static int case_on() {
     return fails;
 }
 
+
+// ------------------------------------------------------------------ the mother-ship child (Phase O2-b)
+//
+// Everything above is small and named by hand, which is what makes a wrong byte pointable. It is not the model. The
+// mother ship's routed experts are gu_in 2560 / n_ff 640 / dn_out 2560 over 512 experts and 48 layers, and the types
+// each layer really carries are in strata_env/Strata-data/packs/iq3_s/native_experts.txt: gate|up is IQ2_S in 20
+// layers, IQ3_XXS in 17, IQ3_S in 10 and IQ4_XS in 1, while down is IQ4_NL in 39 layers and Q2_0 in 9. That file's own
+// per-layer byte counts are the arithmetic this child must answer -- (IQ3_XXS, IQ4_NL) 1,254,400 + 921,600 =
+// 2,176,000, (IQ2_S, IQ4_NL) 1,049,600 + 921,600 = 1,971,200, (IQ3_S, IQ4_NL) 1,408,000 + 921,600 = 2,329,600 --
+// because those are the bytes this card's loader cut out of the GGUF: a packer that priced a row differently would be
+// refused by agree(), not fitted to it.
+//
+// What the small fixture cannot say is the thing Phase O3 leans on: that a real expert of a real shape survives the
+// whole road. So this child packs ONE expert of that shape for BOTH TP=2 cards (six float32 matrices, 4,915,200
+// values), writes the two rows exactly the way tools/l3_cow_pack.py writes them, applies them through the same loader
+// the HTTP door calls, reads them back through expert_fill::fill_row and fill_row_split, and decodes them twice -- the
+// packer's own decode_span and engine/metal/src/ref_quant.cpp's ref::dequant (ggml-quants.c transcribed at 3cf03257),
+// which must agree bit for bit. An encoder graded only against its own decoder is how a wrong super-codebook reads as
+// a plausible expert: the 2026-12-24 IQ4_XS-read-as-IQ4_NL damage (src/engine.cu:3590) is that failure mode, with six
+// months of mileage on it.
+//
+// The weights are drawn at the scale a SwiGLU matrix really has (sigma 0.02), the same draw the O2-b probe graded; a
+// heavy-tailed draw costs IQ2_S about 0.09 of cosine and that is reported in the phase report rather than asserted here.
+namespace {
+
+constexpr long long kMsChildMib = 4;   // both cards' rows of any pair below fit under this ceiling
+constexpr long long kMsGuIn = 2560, kMsFfW = 640, kMsDnOut = 2560;
+constexpr int kMsCards = 2, kMsNexp = 1, kMsLayer = 0;
+constexpr int kMsRows = (int) (kMsFfW / kMsCards);   // 320 gate rows a card: whole 32-value blocks on both halves
+
+struct Acc {
+    double dot = 0, na = 0, nb = 0, se = 0;
+    long long nan = 0, n = 0;
+    void add(const float* want, const float* got, size_t k) {
+        for (size_t i = 0; i < k; ++i) {
+            if (!std::isfinite(got[i])) ++nan;
+            dot += (double) want[i] * got[i];
+            na += (double) want[i] * want[i];
+            nb += (double) got[i] * got[i];
+            const double e = (double) want[i] - (double) got[i];
+            se += e * e;
+        }
+        n += (long long) k;
+    }
+    double cos_() const { return (na > 0 && nb > 0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 0.0; }
+    double rel_() const { return (na > 0 && n > 0) ? std::sqrt(se / (double) n) / std::sqrt(na / (double) n) : 0.0; }
+};
+
+// deterministic normal draws, no <random>: the same seed answers the same weights under -O0, ASan and TSan
+std::vector<float> ms_floats(size_t n, uint64_t seed, double scale) {
+    std::vector<float> v(n, 0.0f);
+    uint64_t s = seed * 0x9E3779B97F4A7C15ull + 1;
+    auto rnd = [&]() { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return (double) s / 18446744073709551616.0; };
+    for (size_t i = 0; i < n; ++i) {
+        double u1 = rnd();
+        if (u1 < 1e-9) u1 = 1e-9;
+        const double u2 = rnd();
+        v[i] = (float) (scale * std::sqrt(-2.0 * std::log(u1)) * std::cos(2.0 * 3.14159265358979323846 * u2));
+    }
+    return v;
+}
+
+fnx::cowpack::Geom ms_geom(int card, int gu_type, int dn_type) {
+    fnx::cowpack::Geom g;
+    g.gu_in = kMsGuIn;
+    g.ff_width = kMsFfW;
+    g.dn_out = kMsDnOut;
+    g.ff0 = (int) ((long long) card * kMsRows);
+    g.ff1 = (int) ((long long) (card + 1) * kMsRows);
+    g.gu_type = gu_type;
+    g.dn_type = dn_type;
+    g.experts = kMsNexp;
+    g.n_cards = kMsCards;
+    return g;
+}
+
+// One expert of the mother ship's own tensors, as a loaded layer would hold them: three mappings of native blocks
+// (valid blocks, so the ORIGINAL row decodes into weights too -- a revert that handed back garbage would show), this
+// card's RowGeo, and the pair each seat would be promoted from. The float32 the packer eats is NOT here: it is the
+// distiller's side, drawn per pair below.
+struct MsFixture {
+    std::vector<uint8_t> g, u, d;
+    std::vector<const char*> was_gu, was_dn;
+    fnx::expert_fill::RowGeo geo[kMsCards];
+    int gu_type = 18, dn_type = 20;
+    size_t gu_row_bytes = 0, rb_dn = 0, gs = 0, ds = 0, row_bytes = 0;
+    size_t src_mat_gu = 0, src_row_dn = 0, src_mat_dn = 0;
+};
+
+bool ms_orig(void* ctx, int card, int layer, long long expert, fnx::cow::Facts& out, std::string& why) {
+    (void) why;
+    MsFixture* f = (MsFixture*) ctx;
+    if (!f || card < 0 || card >= kMsCards || layer != kMsLayer || expert < 0 || expert >= kMsNexp) return false;
+    out = fnx::cow::Facts{};
+    out.card = card;
+    out.layer = layer;
+    out.expert = expert;
+    out.ncard = kMsCards;
+    out.gu_bytes = f->gs;
+    out.dn_bytes = f->ds;
+    out.dn_off = f->gs;
+    out.slot_bytes = f->row_bytes;
+    out.gu_type = f->gu_type;
+    out.dn_type = f->dn_type;
+    return true;
+}
+
+bool ms_prev(void* ctx, int card, int layer, long long expert, const void*& gu, const void*& dn) {
+    (void) layer;
+    (void) expert;
+    MsFixture* f = (MsFixture*) ctx;
+    gu = dn = nullptr;
+    if (!f || card < 0 || card >= kMsCards) return false;
+    // gate|up already has a page-locked home (cpu_host_gu); down does not, which is what a zero boot answers
+    gu = f->was_gu[(size_t) card];
+    dn = f->was_dn[(size_t) card];
+    return true;
+}
+
+MsFixture make_ms_fixture(int gu_type, int dn_type) {
+    MsFixture f;
+    f.gu_type = gu_type;
+    f.dn_type = dn_type;
+    fnx::cowpack::Sizes sz;
+    std::string why;
+    check(fnx::cowpack::row_sizes(ms_geom(0, gu_type, dn_type), sz, &why), "mship: a card's row was sized -- " + why);
+    f.gu_row_bytes = sz.gu_row_bytes;
+    f.gs = sz.gs;
+    f.rb_dn = sz.rb_dn;
+    f.ds = sz.ds;
+    f.row_bytes = sz.gs + sz.ds;
+    f.src_mat_gu = (size_t) kMsFfW * f.gu_row_bytes;
+    f.src_row_dn = (size_t) (kMsFfW / 32) * (size_t) fnx::cowpack::type_facts(dn_type)->bytes;
+    f.src_mat_dn = (size_t) kMsDnOut * f.src_row_dn;
+    f.g.assign(f.src_mat_gu, 0);
+    f.u.assign(f.src_mat_gu, 0);
+    f.d.assign(f.src_mat_dn, 0);
+    ref::random_blocks(gu_type, f.g.data(), (int) kMsFfW, (int) kMsGuIn, 91u + (uint64_t) gu_type * 3, 0.02f);
+    ref::random_blocks(gu_type, f.u.data(), (int) kMsFfW, (int) kMsGuIn, 1991u + (uint64_t) gu_type * 5, 0.02f);
+    ref::random_blocks(dn_type, f.d.data(), (int) kMsDnOut, (int) kMsFfW, 7717u + (uint64_t) dn_type * 7, 0.02f);
+    for (int c = 0; c < kMsCards; ++c) {
+        const long long ff0 = (long long) c * kMsRows;
+        fnx::expert_fill::RowGeo& rg = f.geo[c];
+        rg.g = f.g.data();
+        rg.u = f.u.data();
+        rg.d = f.d.data();
+        rg.src_mat_gu = f.src_mat_gu;
+        rg.row_off = (size_t) ff0 * f.gu_row_bytes;
+        rg.half = (size_t) kMsRows * f.gu_row_bytes;
+        rg.gs = f.gs;
+        rg.src_mat_dn = f.src_mat_dn;
+        rg.src_row_dn = f.src_row_dn;
+        rg.blk_off = (size_t) (ff0 / 32) * (size_t) fnx::cowpack::type_facts(dn_type)->bytes;
+        rg.rb_dn = f.rb_dn;
+        rg.ds = f.ds;
+        rg.n_out = kMsDnOut;
+        rg.nexp = kMsNexp;
+        rg.g_end = f.g.data() + f.g.size();
+        rg.u_end = f.u.data() + f.u.size();
+        rg.d_end = f.d.data() + f.d.size();
+        rg.ok = true;
+        f.was_gu.push_back((const char*) f.g.data() + rg.row_off);
+        f.was_dn.push_back(nullptr);
+    }
+    return f;
+}
+
+// one card's manifest line, built from the bytes the packer wrote rather than from what was hoped for
+fnx::cow::ManRow ms_man_row(int card, const fnx::cowpack::RowOut& r, size_t gs, size_t ds, int gu_type, int dn_type) {
+    fnx::cow::ManRow m;
+    m.card = card;
+    m.layer = kMsLayer;
+    m.expert = 0;
+    m.gu_type = gu_type;
+    m.dn_type = dn_type;
+    m.gu_bytes = gs;
+    m.dn_bytes = ds;
+    m.gu_crc = fnx::bank128::crc64_xz(r.gu.data(), gs);
+    m.dn_crc = fnx::bank128::crc64_xz(r.dn.data(), ds);
+    return m;
+}
+
+// The native-experts ledger (strata_env/Strata-data/packs/iq3_s/native_experts.txt, "strata native experts v3",
+// 48 layer lines, n_expert 512, total 50,292,326,400) names the pair each layer really is and the bytes ONE expert of
+// it holds: 0 18 20 -> 2,176,000, 1 22 42 -> 1,510,400, 2..4 22 20 -> 1,971,200, 45 21 20 -> 2,329,600,
+// 47 23 20 -> 2,662,400. Counting the same file's lines is how the shape of Phase O3's work got sized: gate|up is
+// IQ2_S in 20 layers, IQ3_XXS in 17, IQ3_S in 10 and IQ4_XS in 1, and down is IQ4_NL in 39 and Q2_0 in 9. The packer
+// prices a full expert from the same two type facts, so this is where a wrong block table would show up as a number
+// the shipped ledger does not have -- before a byte of a fork is baked.
+void ms_ledger_bytes(void) {
+    struct Line {
+        int layer, gu_type, dn_type;
+        size_t blob_bytes;    // one expert, whole FF width, exactly as the ledger prints it
+        size_t card_gu, card_dn;   // and what ONE TP=2 card's row of it holds
+    };
+    const Line lines[] = {
+        {0, 18, 20, 2176000, 627200, 460800},   {1, 22, 42, 1510400, 524800, 460800},
+        {2, 22, 20, 1971200, 524800, 460800},   {45, 21, 20, 2329600, 704000, 460800},
+        {47, 23, 20, 2662400, 870400, 460800},
+    };
+    for (const Line& l : lines) {
+        const fnx::cowpack::Geom g = ms_geom(0, l.gu_type, l.dn_type);
+        const fnx::cowpack::TypeFacts* gu = fnx::cowpack::type_facts(l.gu_type);
+        const fnx::cowpack::TypeFacts* dn = fnx::cowpack::type_facts(l.dn_type);
+        check(gu && dn, "mship ledger: the ledger names a type the packer has no block for");
+        if (!gu || !dn) continue;
+        // gate | up: two matrices of ff_width rows of gu_in values. down: dn_out rows of ff_width values.
+        const size_t full_gu = 2 * (size_t) kMsFfW * (size_t) gu->bytes * ((size_t) kMsGuIn / (size_t) gu->block);
+        const size_t full_dn = (size_t) kMsDnOut * ((size_t) kMsFfW / (size_t) dn->block) * (size_t) dn->bytes;
+        check(full_gu + full_dn == l.blob_bytes,
+              "mship ledger layer " + std::to_string(l.layer) + ": a " + gu->name + "+" + dn->name + " expert prices " +
+                  std::to_string(full_gu + full_dn) + " and the ledger says " + std::to_string(l.blob_bytes));
+        fnx::cowpack::Sizes sz;
+        std::string why;
+        const bool sized = fnx::cowpack::row_sizes(g, sz, &why);
+        if (dn->block == 32) {
+            check(sized && sz.gs == l.card_gu && sz.ds == l.card_dn,
+                  std::string("mship ledger layer ") + std::to_string(l.layer) + ": one card's row is " +
+                      std::to_string(sz.gs) + "+" + std::to_string(sz.ds) + " and the tier needs " +
+                      std::to_string(l.card_gu) + "+" + std::to_string(l.card_dn) + " -- " + why);
+        } else {
+            check(!sized && why.find("not cut by 32-value blocks") != std::string::npos,
+                  std::string("mship ledger layer ") + std::to_string(l.layer) + ": a Q2_0 down has no card's slice"
+                  " yet: " + why);
+        }
+    }
+    std::printf("MSHIP ledger: 5 of 48 layer lines priced (18+20 2176000 / 22+42 1510400 / 22+20 1971200 / "
+                "21+20 2329600 / 23+20 2662400); 4 card rows named, the Q2_0 one refused by name\n");
+}
+
+// one pair of the mother ship's five real combinations, both cards, end to end
+void ms_round_trip(const char* name, int gu_type, int dn_type, double gu_floor, double dn_floor, double& ms_out) {
+    using namespace fnx;
+    MsFixture f = make_ms_fixture(gu_type, dn_type);
+    cow::set_orig(cow::Orig{&ms_orig, &f});
+    cow::set_prev(cow::Prev{&ms_prev, &f});
+    for (int c = 0; c < kMsCards; ++c) check(cow::bind(f.geo[c], c, kMsLayer), "mship: bind() armed this card's geometry");
+
+    // the distiller's float32: gate / up are ff_width rows of gu_in values, down is dn_out rows of ff_width. The two
+    // cards' slices tile one matrix, so a slice cut wrong shows up as a card that decodes half a weight.
+    const size_t kMatGu = (size_t) kMsFfW * (size_t) kMsGuIn;
+    const size_t kMatDn = (size_t) kMsDnOut * (size_t) kMsFfW;
+    std::vector<float> gate = ms_floats(kMatGu, 2027u + (uint64_t) gu_type * 31, 0.02);
+    std::vector<float> up = ms_floats(kMatGu, 6007u + (uint64_t) gu_type * 17, 0.02);
+    std::vector<float> down = ms_floats(kMatDn, 991u + (uint64_t) dn_type * 13, 0.02);
+
+    // ---- pack one expert for both cards, and time it: this is the budget an online distillation cycle spends
+    std::vector<fnx::cowpack::RowOut> packed(kMsCards);
+    double ms = 0.0;
+    for (int c = 0; c < kMsCards; ++c) {
+        std::string why;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = cowpack::pack_row(ms_geom(c, gu_type, dn_type), false, gate.data(), up.data(), down.data(),
+                                          packed[(size_t) c], why);
+        ms += (double) std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count() /
+              1000.0;
+        check(ok, std::string("mship ") + name + ": card " + std::to_string(c) + " packed -- " + why);
+        if (!ok) return;
+    }
+    ms_out = ms;
+
+    for (int c = 0; c < kMsCards; ++c) {
+        check(packed[(size_t) c].gu.size() == f.gs && packed[(size_t) c].dn.size() == f.ds &&
+                  f.gs + f.ds == f.row_bytes,
+              std::string("mship ") + name + ": card " + std::to_string(c) + "'s row is the size the shape promised");
+    }
+
+    // ---- the two halves of every row, decoded twice: the packer's own decoder and the engine's independent one
+    std::vector<float> mine((size_t) kMsRows * (size_t) kMsGuIn, 0.0f), want((size_t) kMsRows * (size_t) kMsGuIn, 0.0f);
+    std::vector<float> dnmine((size_t) kMsDnOut * (size_t) kMsRows, 0.0f), dnmine2((size_t) kMsDnOut * (size_t) kMsRows, 0.0f);
+    Acc ag, ad;
+    int bit_diff_blocks = 0;
+    const size_t vals_gu_row = (size_t) kMsGuIn;
+    for (int c = 0; c < kMsCards; ++c) {
+        const fnx::cowpack::RowOut& r = packed[(size_t) c];
+        const long long ff0 = (long long) c * kMsRows;
+        std::string why;
+        for (int half = 0; half < 2; ++half) {
+            const uint8_t* bytes = r.gu.data() + (half ? f.gs / 2 : 0);
+            const float* src = (half ? up.data() : gate.data()) + (size_t) ff0 * (size_t) kMsGuIn;
+            if (!cowpack::decode_span(gu_type, bytes, (size_t) kMsRows * vals_gu_row, mine.data(), &why)) {
+                check(false, std::string("mship ") + name + ": decode_span refused the gate|up half -- " + why);
+                return;
+            }
+            ref::dequant(gu_type, bytes, want.data(), (size_t) kMsRows * vals_gu_row);
+            const size_t gu_blk = (size_t) cowpack::type_facts(gu_type)->block;      // VALUES in one block
+            for (size_t b = 0; b < (size_t) kMsRows * vals_gu_row / gu_blk; ++b)
+                if (std::memcmp(want.data() + b * gu_blk, mine.data() + b * gu_blk, gu_blk * sizeof(float)) != 0)
+                    ++bit_diff_blocks;
+            ag.add(src, mine.data(), (size_t) kMsRows * vals_gu_row);
+        }
+        if (!cowpack::decode_span(dn_type, r.dn.data(), (size_t) kMsDnOut * (size_t) kMsRows, dnmine.data(), &why)) {
+            check(false, std::string("mship ") + name + ": decode_span refused the down half -- " + why);
+            return;
+        }
+        ref::dequant(dn_type, r.dn.data(), dnmine2.data(), (size_t) kMsDnOut * (size_t) kMsRows);
+        const size_t dn_vals_row = (size_t) kMsRows;
+        const size_t dn_blk = (size_t) cowpack::type_facts(dn_type)->block;
+        for (size_t b = 0; b < (size_t) kMsDnOut * dn_vals_row / dn_blk; ++b)
+            if (std::memcmp(dnmine.data() + b * dn_blk, dnmine2.data() + b * dn_blk, dn_blk * sizeof(float)) != 0)
+                ++bit_diff_blocks;
+        for (size_t o = 0; o < (size_t) kMsDnOut; ++o)
+            ad.add(down.data() + o * (size_t) kMsFfW + ff0, dnmine.data() + o * dn_vals_row, dn_vals_row);
+    }
+    check(bit_diff_blocks == 0, std::string("mship ") + name + ": the packer's decoder and the engine's independent one"
+                                            " disagree on " + std::to_string(bit_diff_blocks) + " blocks");
+    check(ag.nan == 0 && ad.nan == 0, std::string("mship ") + name + ": a decoded weight is not a number (" +
+                                          std::to_string(ag.nan + ad.nan) + ")");
+    check(ag.cos_() >= gu_floor, std::string("mship ") + name + ": gate|up rebuilt at cos " + std::to_string(ag.cos_()) +
+                                     ", under the " + std::to_string(gu_floor) + " the type owes");
+    check(ad.cos_() >= dn_floor, std::string("mship ") + name + ": down rebuilt at cos " + std::to_string(ad.cos_()) +
+                                     ", under the " + std::to_string(dn_floor) + " the type owes");
+
+    // ---- the two rows through the production door, as the two files tools/l3_cow_pack.py writes
+    std::vector<cow::ManRow> rows;
+    std::vector<uint8_t> blob;
+    for (int c = 0; c < kMsCards; ++c) {
+        rows.push_back(ms_man_row(c, packed[(size_t) c], f.gs, f.ds, gu_type, dn_type));
+        blob.insert(blob.end(), packed[(size_t) c].gu.begin(), packed[(size_t) c].gu.end());
+        blob.insert(blob.end(), packed[(size_t) c].dn.begin(), packed[(size_t) c].dn.end());
+    }
+    std::string safe = name;
+    for (char& ch : safe)
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' ||
+              ch == '-'))
+            ch = '_';
+    const std::string tag = std::to_string((long) getpid()) + "_" + safe;
+    const std::string man_path = "/tmp/l3_cow_mship_" + tag + ".manifest";
+    const std::string blob_path = "/tmp/l3_cow_mship_" + tag + ".blob";
+    {
+        std::FILE* mf = std::fopen(man_path.c_str(), "wb");
+        std::FILE* bf = std::fopen(blob_path.c_str(), "wb");
+        const std::string text = cow::manifest_text(rows);
+        std::fwrite(text.data(), 1, text.size(), mf);
+        std::fclose(mf);
+        std::fwrite(blob.data(), 1, blob.size(), bf);
+        std::fclose(bf);
+    }
+
+    // a demote's lease out is not a quiet boundary, at mother-ship sizes either
+    {
+        std::vector<cow::Row> pub;
+        std::string why;
+        check(!cow::apply_manifest(rows, blob.data(), blob.size(), boundary(/*lease_out=*/true), pub, why) &&
+                  why.find("bank is leased out") != std::string::npos,
+              std::string("mship ") + name + ": a lease out still refuses: " + why);
+        check(cow::table().used_bytes() == 0 && g_live_blocks == 0, "mship: the refusal took nothing");
+    }
+
+    std::vector<cow::Row> published;
+    std::string why;
+    check(cow::load_and_apply(man_path, blob_path, boundary(), published, why), std::string("mship ") + name + ": the"
+            " two files applied -- " + why);
+    check(published.size() == (size_t) kMsCards && cow::table().used_bytes() == (size_t) kMsCards * f.row_bytes,
+          std::string("mship ") + name + ": both cards' rows are standing");
+    check(g_live_blocks == (long long) kMsCards, "mship: one block per row, no more");
+    for (int c = 0; c < kMsCards; ++c) {
+        check(published[(size_t) c].holds_host_pair &&
+                  published[(size_t) c].was_gu == f.was_gu[(size_t) c] && published[(size_t) c].was_dn == nullptr,
+              std::string("mship ") + name + ": card " + std::to_string(c) + " remembers the pair an L1 promotion"
+              " would hand back");
+        // the seat's own bytes are where the promotion DMA starts: look() must answer with the packed row
+        const cow::Row* seat = cow::table().look(c, kMsLayer, 0);
+        check(seat && std::memcmp(seat->gu, packed[(size_t) c].gu.data(), f.gs) == 0 &&
+                  std::memcmp(seat->dn, packed[(size_t) c].dn.data(), f.ds) == 0,
+              std::string("mship ") + name + ": card " + std::to_string(c) + "'s seat points at the revised bytes");
+    }
+    cow::note_plan();
+    const double expect_headroom =
+        (double) cow::mib() / 1024.0 - (double) cow::table().used_bytes() / (1024.0 * 1024.0 * 1024.0);
+    check(std::fabs(cow::unclaimed_gib() - expect_headroom) < 1e-12 &&
+              cow::unclaimed_gib() < (double) cow::mib() / 1024.0,
+          "mship: the plan's headroom took the rows off");
+
+    // ---- and every tier reads them through the one function that supplies a row
+    for (int c = 0; c < kMsCards; ++c) {
+        std::vector<uint8_t> got(f.row_bytes, 0);
+        check(expert_fill::fill_row(f.geo[c], 0, (char*) got.data()), "mship: fill_row answers the revised seat");
+        check(std::memcmp(got.data(), packed[(size_t) c].gu.data(), f.gs) == 0 &&
+                  std::memcmp(got.data() + f.gs, packed[(size_t) c].dn.data(), f.ds) == 0,
+              std::string("mship ") + name + ": card " + std::to_string(c) + "'s cold-pool road returns the revised row");
+        std::vector<uint8_t> gu(f.gs, 0), dn(f.ds, 0);
+        check(expert_fill::fill_row_split(f.geo[c], 0, (char*) gu.data(), (char*) dn.data()),
+              "mship: fill_row_split answers");
+        check(gu == packed[(size_t) c].gu && dn == packed[(size_t) c].dn,
+              std::string("mship ") + name + ": the prompt stage's road returns the same two halves");
+    }
+
+    // ---- revert: the ORIGINAL bytes and the ORIGINAL pair, with no frame left standing
+    std::vector<cow::Row> back;
+    check(cow::table().revert_all(boundary(), back, why) && back.size() == (size_t) kMsCards,
+          std::string("mship ") + name + ": both revisions handed back -- " + why);
+    for (size_t k = 0; k < back.size(); ++k)
+        check(back[k].was_gu == f.was_gu[(size_t) back[k].f.card] && back[k].was_dn == nullptr,
+              "mship: the pair handed back is the seat's own original");
+    check(cow::table().used_bytes() == 0 && g_live_blocks == 0 && g_live_bytes == 0,
+          "mship: revert left no block and no byte -- the leak count");
+    for (int c = 0; c < kMsCards; ++c) {
+        std::vector<uint8_t> got(f.row_bytes, 0);
+        check(expert_fill::fill_row(f.geo[c], 0, (char*) got.data()), "mship: the seat answers again after a revert");
+        fnx::expert_fill::RowGeo bare = f.geo[c];
+        bare.cow = nullptr;
+        std::vector<uint8_t> file_row(f.row_bytes, 0);
+        check(expert_fill::fill_row(bare, 0, (char*) file_row.data()), "mship: the bare geometry answers");
+        check(got == file_row, std::string("mship ") + name + ": card " + std::to_string(c) +
+                                   " is byte for byte the model's own row again");
+    }
+    std::remove(man_path.c_str());
+    std::remove(blob_path.c_str());
+
+    std::printf("MSHIP %-16s gu=%-8s dn=%-8s one card's row %zu+%zu=%zu bytes | cos gu %.6f (rel %.5f) dn %.6f"
+                " (rel %.5f) | oracle bit_diff_blocks=0 nan=0 | one expert both cards %.1f ms\n",
+                name, cowpack::type_facts(gu_type)->name, cowpack::type_facts(dn_type)->name, f.gs, f.ds, f.row_bytes,
+                ag.cos_(), ag.rel_(), ad.cos_(), ad.rel_(), ms);
+}
+
+// the ninth layer's down type: Q2_0 blocks at 64 values, and src/expert_fill.hpp:187 cuts a down row by 32-value
+// blocks, so no card's slice of it can be named. Phase O3-A must know this is a refusal and not a bug in its packer:
+// the SPAN still round-trips, only the per-card row has no rule yet.
+void ms_q2_0_span(void) {
+    using namespace fnx;
+    const size_t n = (size_t) kMsDnOut * (size_t) kMsFfW;      // one mother-ship down matrix, 640 wide
+    std::vector<float> x = ms_floats(n, 4242u, 0.02);
+    const cowpack::TypeFacts* tf = cowpack::type_facts(42);
+    std::vector<uint8_t> blk(tf->bytes * (n / tf->block));
+    std::string why;
+    check(cowpack::bake_span(42, x.data(), n, blk.data(), &why), "mship Q2_0: the span baked -- " + why);
+    std::vector<float> mine(n, 0.0f), oracle(n, 0.0f);
+    check(cowpack::decode_span(42, blk.data(), n, mine.data(), &why), "mship Q2_0: decode_span read it -- " + why);
+    ref::dequant(42, blk.data(), oracle.data(), n);
+    int diff = 0;
+    for (size_t b = 0; b < n / (size_t) tf->block; ++b)
+        if (std::memcmp(oracle.data() + b * (size_t) tf->block, mine.data() + b * (size_t) tf->block,
+                        (size_t) tf->block * sizeof(float)) != 0)
+            ++diff;
+    Acc a;
+    a.add(x.data(), mine.data(), n);
+    check(diff == 0, "mship Q2_0: the two decoders disagree on " + std::to_string(diff) + " blocks");
+    check(a.nan == 0 && a.cos_() >= 0.80, "mship Q2_0: rebuilt at cos " + std::to_string(a.cos_()));
+    for (int gu : {22, 18}) {
+        const cowpack::Geom g = ms_geom(0, gu, 42);
+        cowpack::Sizes sz;
+        std::string rwhy;
+        check(!cowpack::row_sizes(g, sz, &rwhy) && rwhy.find("not cut by 32-value blocks") != std::string::npos,
+              std::string("mship Q2_0: a ") + cowpack::type_facts(gu)->name + " gate with a Q2_0 down is refused by"
+              " name, not re-cut: " + rwhy);
+        check(sz.gs == 0 && sz.ds == 0, "mship Q2_0: and the refusal prices nothing");
+    }
+    std::printf("MSHIP Q2_0 down span: n=%zu cos %.6f (rel %.5f) bit_diff_blocks=0 | row_sizes refuses: %s\n",
+                n, a.cos_(), a.rel_(), "the down tensor is not cut by 32-value blocks");
+}
+
+}  // namespace
+
+static int case_mship() {
+    using namespace fnx;
+    std::printf("CASE=mship FNX_L3_COW_MIB=\"%s\"\n", std::getenv("FNX_L3_COW_MIB"));
+    check(cow::on() && cow::mib() == kMsChildMib, "mship: the ceiling is what the child asked for");
+    cow::Alloc a;
+    a.alloc = &heap_alloc;
+    a.free = &heap_free;
+    a.ctx = nullptr;
+    a.kind = "heap (desk)";
+    cow::set_alloc(a);
+    cow::table().configure(1, kMsCards, kMsNexp);
+    cow::note_plan();
+
+    // the five pairs the mother ship really runs (native_experts.txt's 48 layer lines): three of them are the ones a
+    // fork would land on, and the two wide ones are the headroom check
+    double ms_iq3xxs = 0, ms_iq2s = 0, ms_iq3s = 0, ms_iq4xs = 0;
+    ms_ledger_bytes();
+    ms_round_trip("IQ3_XXS+IQ4_NL", 18, 20, 0.96, 0.99, ms_iq3xxs);
+    ms_round_trip("IQ2_S+IQ4_NL", 22, 20, 0.90, 0.99, ms_iq2s);
+    ms_round_trip("IQ3_S+IQ4_NL", 21, 20, 0.99, 0.99, ms_iq3s);
+    ms_round_trip("IQ4_XS+IQ4_NL", 23, 20, 0.99, 0.99, ms_iq4xs);
+    ms_q2_0_span();
+    check(g_live_blocks == 0 && g_live_bytes == 0, "mship: every block and every byte came back");
+    std::printf("MSHIP fails=%d live_blocks=%lld live_bytes=%lld\n", fails, g_live_blocks, g_live_bytes);
+    return fails;
+}
+
 int main() {
     const char* only = std::getenv("L3COW_CASE");
     if (!only) {
@@ -820,7 +1305,7 @@ int main() {
             const char* name;
             const char* mib;
         };
-        const Case cases[] = {{"off", nullptr}, {"on", "1"}};
+        const Case cases[] = {{"off", nullptr}, {"on", "1"}, {"mship", "4"}};
         int total = 0;
         for (const Case& c : cases) {
             std::string self = "/proc/self/exe";
@@ -862,6 +1347,8 @@ int main() {
         rc = case_off();
     else if (which == "on")
         rc = case_on();
+    else if (which == "mship")
+        rc = case_mship();
     else {
         std::printf("FAIL: unknown L3COW_CASE=%s\n", only);
         rc = 1;

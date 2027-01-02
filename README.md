@@ -460,17 +460,31 @@ Q8_0 and Q4_0 through the engine's own reference quantizers (`engine/src/quant/a
 bit-for-bit what the shipped layer would have written - and every other type the loader knows is carried as a
 byte-exact pass-through. Round trip, measured through the engine's real decoders
 (`engine/include/strata/artifact/dequant.hpp`): worst error 0.5408 |d| for Q8_0 (format bound 0.6), 0.6038 for
-Q4_0 (1.0), 11.997 for IQ4_NL (12.5), 0.5000 for Q2_0 (0.55). Gate S grew to 17 phases (16: off is the boot that
+Q4_0 (1.0), 11.997 for IQ4_NL (12.5), 0.5000 for Q2_0 (0.55). Phase O2-b added the four super-codebook types the
+mother ship's `gu` side actually ships - `IQ3_XXS` / `IQ3_S` / `IQ2_S` / `IQ4_XS` (`l3_cow_pack.hpp:197-712`, with
+the shipped grids read from `strata/quant/strata-quant-common.h`) - and graded every one of them against an
+*independent* decoder as well as the packer's own: `engine/metal/src/ref_quant.cpp` is ggml-quants.c transcribed at
+3cf03257, and on 2,048 random valid blocks per type and on one mother-ship expert's real packed rows the two
+decoders agree block for block (0 differences). Rebuilt at the model's own geometry (`gu_in 2560`, `n_ff 640`,
+`dn_out 2560`, both TP=2 cards), one expert costs 677 ms for `IQ3_XXS+IQ4_NL` and 2,936 ms for `IQ2_S+IQ4_NL`, and
+rebuilds at cosine 0.9715 / 0.9694 / 0.9910 / 0.9969 (`IQ3_XXS` / `IQ2_S` / `IQ3_S` / `IQ4_XS` gate side, against
+float32 drawn at a SwiGLU matrix's own scale); the byte counts come out the same as the shipped ledger's lines -
+2,176,000 / 1,971,200 / 2,329,600 / 2,662,400 per expert, 627,200 + 460,800 per card seat
+(`strata_env/Strata-data/packs/iq3_s/native_experts.txt`). Both distillers call it through one face:
+`out/Strata/tools/l3_cow_pack.py` (pack / verify / facts over the packer binary, and install / status / revert
+against `POST /v1/l3/cow`, atomic tmp-then-rename, every refusal named and leaving nothing behind). Gate S grew to 17 phases (16: off is the boot that
 was, and on, every tier answers the revised row - a lying manifest, a type the card does not have, a row the seat
 cannot hold and a torn payload are all refused with the table unmoved, and a revert hands back the original bytes
 and the original host pair; 17: the ceiling inside the host RAM plan, four boxes), and a new unit
 (`engine/src/split/tools/l3_cow_test.cpp`) grades the packer and the rules. ASan's LeakSanitizer caught the one
 real bug in the draft: a re-bake gave back the incumbent's pinned frames but left its 128-byte record standing, so
 a seat re-baked *n* times leaked *n* records - `publish()` frees it now (`engine/src/split/src/l3_cow.hpp:452`).
-Two things are deliberately not done here: the mother ship's `gu` side is IQ3_XXS / IQ3_S / IQ2_S / IQ4_XS and
-those four encoders are not written (their codebooks are in `engine/third_party/strata-ggml/.../ggml-common.h`, so
-a fork that wants them pre-bakes its bytes outside), and nothing is open on the card - production stays at
-`FNX_L3_COW_MIB=0`, so the running 8010 sees none of this until an operator names a ceiling.
+Two things are still deliberately not done here. Nothing is open on the card: production stays at
+`FNX_L3_COW_MIB=0`, so the running 8010 sees none of this until an operator names a ceiling. And 9 of the model's
+48 layers cut their `down` tensor at `Q2_0`'s 64-value blocks, which `engine/src/split/src/expert_fill.hpp:187`
+has no rule for - a `Q2_0` down still bakes and round-trips as a span, but no card's *slice* of it can be named, so
+those 9 layers cannot hold a revised row until Phase O3-A decides whether to teach the loader that cut or fold those
+layers onto `IQ4_NL`.
 
 ## Opt-in tier controls - implemented, measured, still off by default
 
