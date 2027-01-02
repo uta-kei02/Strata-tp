@@ -37,6 +37,7 @@ Production's 8010 is never the default target: the loop points at 8002 until a d
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import inspect
 import json
@@ -59,6 +60,14 @@ import l8b2_online_idle as oi         # noqa: E402  (the cycle this loop repeats
 WORK = oi.WORK
 STATE_NAME = "state.json"
 LOCK_NAME = "loop.lock"
+# A second, shorter lock, shared with the online distillers (tools/online_distill_deepseek.py, and xmoe_rw's
+# XMOE_RW_DISTILL_LOCK_PATH).  `loop.lock` above is a process guard: `main` takes it at start-up and holds it through
+# every sleep and cooldown (`main` at the bottom of this file), so an online turn that asked for it would be refused
+# for as long as the loop was alive.  A distiller's turn is a *cycle* long, so what both sides need is a lock that
+# exists only across the write half of a cycle -- and the default is off, which is exactly this file's behaviour
+# before Phase O3-B.
+DISTILL_LOCK_NAME = "distill.lock"
+DISTILL_LOCK_ENV = "L8B2_DISTILL_LOCK_PATH"
 ADOPTED_LEAF = "adopted"
 LEDGER_NAME = "fold_source_adopted.txt"
 DEFAULT_STATE_DIR = os.path.join(WORK, "logs", "tmp", "s8b16_state")
@@ -186,6 +195,68 @@ class LoopLock:
             except OSError:
                 pass
             self.fd = None
+
+
+class DistillLock:
+    """One cycle's hold on the shared write window, or a busy skip that moves no counter.
+
+    The same `flock(LOCK_EX | LOCK_NB)` contract as `LoopLock` above and as both distillers, on a path the operator
+    names (`--distill-lock` / `L8B2_DISTILL_LOCK_PATH`).  An empty path means the feature is off and nothing is asked
+    for -- the pre-O3-B behaviour, kept as the default.  Contention is not an error: the loop stands aside until the
+    next poll, writes the skip into its record, and neither `streak_errors` nor `streak_no_promote` moves, because a
+    neighbour holding the window is the two tools taking turns rather than a fault.  The file is never unlinked:
+    unlinking a lock somebody else is waiting on moves the inode underneath them and leaves two holders.
+    """
+
+    def __init__(self, path):
+        self.path = str(path or "").strip()
+        self.fd = None
+
+    @property
+    def asked(self):
+        return bool(self.path)
+
+    def acquire(self):
+        if not self.asked:
+            return {"ok": True, "path": "", "asked": False, "why": ""}
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self.path)) or ".", exist_ok=True)
+        except OSError as exc:
+            return {"ok": False, "path": self.path, "asked": True, "contended": False,
+                    "why": "the distill lock's directory could not be made: %s" % exc}
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o644)
+        except OSError as exc:
+            return {"ok": False, "path": self.path, "asked": True, "contended": False,
+                    "why": "the distill lock could not be opened: %s" % exc}
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(fd)
+            contended = int(getattr(exc, "errno", 0)) in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES)
+            return {"ok": False, "path": self.path, "asked": True, "contended": contended,
+                    "why": ("%s is held by an online distiller, so this cycle waits for the next gap"
+                            % self.path) if contended else "the distill lock could not be taken: %s" % exc}
+        try:
+            os.ftruncate(fd, 0)
+            os.write(fd, ("%d cycle %s\n" % (os.getpid(), stamp(now_s()))).encode())
+        except OSError:
+            pass
+        self.fd = fd
+        return {"ok": True, "path": self.path, "asked": True, "pid": os.getpid(), "why": ""}
+
+    def release(self):
+        if self.fd is None:
+            return
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+        self.fd = None
 
 
 # ------------------------------------------------------------------------------ the six idle checks
@@ -484,6 +555,9 @@ class IdleLoop:
         self.cycle_takes_guard = accepts_abort_callback(self.cycle)
         self.state = read_state(self.state_dir, self.live_dir)
         self.base_url = str(args.base_url).rstrip("/")
+        # `--distill-lock` / L8B2_DISTILL_LOCK_PATH: empty (the default) keeps this loop exactly as it was, holding
+        # nothing but its own `loop.lock` and never asking an online distiller for a window
+        self.distill = DistillLock(getattr(args, "distill_lock", "") or "")
 
     # ------------------------------------------------------------------ handing the slot back
     def guard(self):
@@ -596,6 +670,33 @@ class IdleLoop:
             record["action"] = "skipped"
             log("skipped: %s" % " | ".join(checked["problems"][:3]))
             return record
+        return self._in_shared_window(record)
+
+    def _in_shared_window(self, record):
+        """Take the distillers' lock for the write half of a cycle, and hand it back before the sleep.
+
+        The idle proof above is read-only -- `GET /metrics`, the two doors, one `nvidia-smi` -- so it never needs the
+        window and never takes it.  What does need it is the cycle: it distils, and an online distiller reading an HDD
+        slice and offering a copy-on-write row is doing the same thing in the same inference gap.  A contention here
+        is the two tools taking turns: `action="skipped"`, no streak moves, no cooldown is armed, and the next poll is
+        `--poll-s` away.
+        """
+        if not self.distill.asked:
+            return self._run_cycle(record)
+        held = self.distill.acquire()
+        record["distill_lock"] = held
+        if not held["ok"]:
+            record["action"] = "skipped"
+            record.setdefault("checks", {}).setdefault("problems", []).append(held["why"])
+            log("skipped: %s" % held["why"])
+            return record
+        try:
+            return self._run_cycle(record)
+        finally:
+            self.distill.release()
+
+    def _run_cycle(self, record):
+        """The cycle itself: the pipeline, its gate, the state it leaves behind, and the known-good landing."""
         generation = next_generation(self.adopt_root)
         # the cycle writes its run document, its banks and its staging GGUF under live_dir, so the directory is the
         # loop's to make -- a first cycle on a fresh state directory would otherwise die on its first open
@@ -956,6 +1057,13 @@ def build_parser():
     ap.add_argument("--boot", action="store_true", help="let a cycle start the stage itself, and stop it at the end")
     ap.add_argument("--min-gain", dest="min_gain", type=float, default=0.0)
     ap.add_argument("--state-dir", dest="state_dir", default=DEFAULT_STATE_DIR)
+    ap.add_argument("--distill-lock", dest="distill_lock", default=os.environ.get(DISTILL_LOCK_ENV, ""),
+                    help="a lock file shared with the online distillers (env %s): held only across a cycle's write "
+                         "half and released before the sleep, so a 30-minute loop that is idle is not a loop that is "
+                         "busy.  Empty (the default) asks for nothing, which is this loop's behaviour before the "
+                         "online bakes existed; point it at the same path as xmoe_rw's XMOE_RW_DISTILL_LOCK_PATH and "
+                         "tools/online_distill_deepseek.py --lock-path to make all three take turns"
+                         % DISTILL_LOCK_ENV)
     ap.add_argument("--out-dir", dest="out_dir", default="", help="where a cycle works (default <state-dir>/live)")
     ap.add_argument("--free-mib-floor", dest="free_mib_floor", type=int, default=b2.VRAM_FLOOR_MIB,
                     help="guard 2: the 5070 has to hold at least this much free before a cycle may distil")

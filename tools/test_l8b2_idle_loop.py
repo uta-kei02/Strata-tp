@@ -259,6 +259,8 @@ def args_of(root, **over):
                       ("--stop-grace-s", "stop_grace_s")):
         if key in over:
             argv += [flag, str(over[key])]
+    if "distill_lock" in over:
+        argv += ["--distill-lock", str(over["distill_lock"])]
     return argv
 
 
@@ -282,6 +284,101 @@ def run_cycles(loop, times):
         if loop.clock is not None:
             loop.clock.advance(90000.0)          # past any cooldown this test could have armed
     return out
+
+
+class SharingTheWriteWindow(unittest.TestCase):
+    """Phase O3-B: the 30-minute loop and an online distiller take TURNS on one lock, not turns over each other.
+
+    Two locks, on purpose.  `loop.lock` (the `LoopLock` above) is a PROCESS guard: `main` takes it once and holds it
+    for the whole life of the loop, so a distiller that asked for it would be shut out for 30 minutes at a time.
+    `distill.lock` is a CYCLE guard: it is held across the write half of one cycle -- the distil, the gate, the
+    adopt -- and handed back before the sleep, which is exactly the window an HDD slice bake wants.  The tests below
+    are the four things that design promises: off by default, released across a cycle, released when the cycle dies,
+    and a contention that moves no counter."""
+
+    def test_the_default_asks_for_nothing_and_writes_no_new_file(self):
+        root = _tmp("window-off")
+        loop = make_loop(root, cycle=Cycle(["promote"]))
+        self.assertFalse(loop.distill.asked, "an operator who exported nothing must get the old loop")
+        record = loop.run_once()
+        self.assertEqual(record["action"], "promote")
+        self.assertNotIn("distill_lock", record, "an off window must not even claim a lock")
+        self.assertFalse(os.path.exists(os.path.join(loop.state_dir, ll.DISTILL_LOCK_NAME)),
+                         "an off window must not leave a lock file behind")
+
+    def test_a_cycle_holds_the_window_and_hands_it_back_before_the_sleep(self):
+        root = _tmp("window-held")
+        path = os.path.join(root, "distill.lock")
+        loop = make_loop(root, cycle=Cycle(["promote"]), distill_lock=path)
+        records = run_cycles(loop, 2)                     # one cycle, the cooldown the loop armed, then another
+        self.assertEqual([one["action"] for one in records], ["promote", "promote"],
+                         "a released window must not cost the next cycle")
+        record = records[0]
+        self.assertTrue(record["distill_lock"]["ok"], record["distill_lock"])
+        self.assertEqual(record["distill_lock"]["path"], path)
+        # the cycle is over, so the window belongs to whoever asks next -- a distiller, in particular
+        neighbour = ll.DistillLock(path)
+        self.assertTrue(neighbour.acquire()["ok"], "the loop slept holding the window")
+        self.assertTrue(os.path.exists(path), "a lock file that was unlinked moves the inode under a waiter")
+        neighbour.release()
+
+    def test_a_distiller_holding_the_window_makes_the_cycle_stand_aside_without_a_streak(self):
+        root = _tmp("window-busy")
+        path = os.path.join(root, "distill.lock")
+        loop = make_loop(root, cycle=Cycle(["promote"]), distill_lock=path)
+        held = ll.DistillLock(path)
+        self.assertTrue(held.acquire()["ok"])
+        record = loop.run_once()
+        self.assertEqual(record["action"], "skipped", "a contended window is a polite no, not a broken loop")
+        self.assertIn("online distiller", record["distill_lock"]["why"])
+        self.assertTrue(record["distill_lock"]["contended"])
+        self.assertEqual(loop.cycle.calls, 0, "a cycle that never got the window must not distil anyway")
+        self.assertEqual(loop.state["streak_errors"], 0, "a neighbour's turn is not this loop's error")
+        self.assertEqual(loop.state["streak_no_promote"], 0, "nor is it a wasted attempt worth a cooldown")
+        self.assertFalse(any("skipped" in str(one).lower() and "distill" in str(one).lower()
+                             for one in (loop.state.get("breaker") or [])))
+        held.release()
+        self.assertEqual(loop.run_once()["action"], "promote",
+                         "the next poll has to run once the distiller is done")
+
+    def test_the_read_only_idle_proof_costs_the_window_nothing(self):
+        root = _tmp("window-proof")
+        path = os.path.join(root, "distill.lock")
+        probe = Probe(in_flight=1)                         # the server is answering somebody: no gap, no cycle
+        loop = make_loop(root, probe=probe, cycle=Cycle(["promote"]), distill_lock=path)
+        record = loop.run_once()
+        self.assertEqual(record["action"], "skipped")
+        self.assertNotIn("distill_lock", record,
+                         "the proof is a GET and an nvidia-smi: it must not lock anybody out")
+        self.assertEqual(loop.cycle.calls, 0)
+        # ... and a window held by a distiller does not stop the proof from being answered
+        held = ll.DistillLock(path)
+        self.assertTrue(held.acquire()["ok"])
+        self.assertEqual(loop.run_once()["action"], "skipped")
+        held.release()
+
+    def test_a_cycle_that_died_still_handed_the_window_back(self):
+        root = _tmp("window-died")
+        path = os.path.join(root, "distill.lock")
+        loop = make_loop(root, cycle=Cycle(["boom"]), distill_lock=path)
+        loop.run_once()
+        neighbour = ll.DistillLock(path)
+        self.assertTrue(neighbour.acquire()["ok"],
+                        "a cycle that raised while holding the window left a distiller locked out forever")
+        neighbour.release()
+
+    def test_the_cli_knob_defaults_to_the_environment_it_shares_with_the_distillers(self):
+        root = _tmp("window-env")
+        path = os.path.join(root, "from-env.lock")
+        os.environ[ll.DISTILL_LOCK_ENV] = path
+        try:
+            ns = ll.build_parser().parse_args(args_of(root))
+            self.assertEqual(ns.distill_lock, path)
+            self.assertTrue(ll.DistillLock(ns.distill_lock).asked)
+        finally:
+            del os.environ[ll.DISTILL_LOCK_ENV]
+        self.assertEqual(ll.build_parser().parse_args(args_of(root)).distill_lock, "",
+                         "with the environment cleared the knob is off again")
 
 
 class TierBudget(unittest.TestCase):

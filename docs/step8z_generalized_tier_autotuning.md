@@ -443,6 +443,7 @@ SASS md5 `c900ea9d9ceede5adeee41a814250396`（14,410,335 行）差分 0 行・st
 | Phase O1（本節 §9） | 2027-01-01 | `zeroboot` × `FNX_L2_BANK_MIB=128` の `clean drop` を確立: `clean_lane_first()` / `lane_probe_order()` を `l2_bank_pick.hpp:473` / `:488` へ（`l2_banks.cu:1871-1872` が従う）、`reserve()` の丸めを `bank_logical_bytes()`（`:452`、**切り捨て**＝2 段契約の床を割らない）へ。`promote(mode="empty")` / arena tail / stale 記録が残す「誰のもでもない席」を `l2_banks.cu:2613 fill_seats()` が埋める（供給は `l3_pool::peek()` → `file_or_bank_into()` の順で二重読込 0、席は `plan_seat_fill()`）。接続 4 点 = `l2_offload.cu:4126`（turn 境界・swap より前）/ `:2228`（2Q）/ `:4888`（re-lay 末尾）/ `:5108`（idle refill）、trade ゲート `:2251`。ノブ 4 つ（`FNX_L2_BANK_CLEAN_FIRST` / `FNX_L2_SEAT_FILL` / `FNX_L2_BANK_SEAT_FILL_ROWS` / `_MIB`、既定は `fnx::zero_boot()`）を `CLASSIC_STRIP` へ。Gate S を 15 phase 化（§9.4）、`l2_bank_pick_test` へ exact offsets 回帰、3 層契約 Case 1/2/3 へ 2 キー。stage `6634cdbfaf9d03e5b5640f87492835a8`（Gate B 本則 0 行差分・シンボル 3,542 不変） |
 | Phase O2（本節 §10） | 2027-01-02 | **L3 CoW 改訂オーバーレイ**（新規 `l3_cow.hpp` 814 行 / `l3_cow_pack.hpp` 438 行 / `tools/l3_cow_pack_main.cpp` 312 行）: 固定 pinned ceiling `FNX_L3_COW_MIB`（既定 **0**＝確保 0 B・旧挙動完全一致・HTTP ドアも閉じる。`engine.cu:1471-1481` が `cudaHostAlloc` アロケータを bind、未 bind は install 拒否）、geometry へ card/layer を載せ `expert_fill.hpp:243`（`fill_row` `:262` / `fill_row_split` `:301`）で**全階層が同じ改訂バイトを答える**（bind 点 = `model.cpp:1039` / `l2_banks.cu:359`）、`fnx::mem::note_cow_reserve()`（`tp_opt.hpp:833`）が **ceiling − 立っている byte**だけを plan へ計上（本機 56 GiB 枠で `l3_cap 4,875 → 4,300 MiB/card`）、書込は Quiet 4 条件（`l2_naturalize.hpp:602-617`、`lease_zero` 含む）の静止窓だけ（`Engine::l3_cow` = `engine.cu:2919` がカード同期→may_write）、ドア 2 つ（`sfnx.cpp:1599` の `L3COW`／`server.py:10642` の `POST /v1/l3/cow`。400＝ドア無し・409＝今じゃない・503＝ceiling 不足、`status` は FIFO を取らない poll）、ネイティブ量子化パッカー（bake = F32 / Q8_0 / Q4_0 / IQ4_NL / Q2_0、Q8_0・Q4_0 は `engine/src/quant/act_ref.cpp` と**バイト一致**、往復実測は実デコーダで 0.5408 / 0.6038 / 11.997 / 0.5000 `|d|`＝いずれも理論上限内、其余の既知型は byte-exact pass-through）。Gate S を **17 phase** 化し新規 unit `l3_cow_test` を plain / ASan x3 / TSan x3 へ組込む。**ASan の LeakSanitizer が実バグを 1 件捕まえた**: 再ベイクで incumbent の pinned frame は返るが `Row`（128 B）が残り、同一席を n 回焼き直すと n 件泄漏 → `l3_cow.hpp:452` で `delete old;`。同時にゲート判定の穴（`ERROR: LeakSanitizer` 不問・`run_rc` 非チェック）を潰した。stage `91bec11109cec7b02d9b9dcc45bd2594`（Gate B 本則 0 行差分・シンボル 3,542 不変・出荷 `443db65350dbde071a851c9350f419be` 不変）。**本番 8010 は引き続き M3c の `4a37856c…` で稼働中**（O2 は未反映・`L3_COW_MIB` 既定 0） |
 | Phase O2-b（本節 §11） | 2027-01-02 | 母艦 `gu` 実使用 4 型の FP32→ネイティブ**エンコーダ追加**（`l3_cow_pack.hpp:197-712`、ヘッダ 438 → 1,090 行）: `Codebook`（`:215`）/ `build_codebook`（`:227`）/ `best_entry`（`:316`・Cauchy 下界 `(db|g|-|a|)²` で候補を 1 帯域へ絞った後に見つけた候補だけで LSQ 二段 refine・tie は最小 index で決定的）と `bake_iq3_xxs`（`:397`）/ `bake_iq2_s`（`:483`）/ `bake_iq3_s`（`:561`）/ `bake_iq4_xs`（`:633`）。**独立オラクル検証**: `engine/metal/src/ref_quant.cpp`（ggml-quants.c 3cf03257 転載）と `decode_span` が 6 型 2,048 block・実母艦 packed 行とも `bit_diff_blocks=0`。実母艦 1 エキスパート（TP=2 両カード 6 行列）往復実測 cos `IQ3_XXS` 0.9715 / `IQ2_S` 0.9694 / `IQ3_S` 0.9910 / `IQ4_XS` 0.9969・`dn IQ4_NL` 0.9966、エンコード 677 ms / 2,936 ms / 949 ms / 218 ms。ledger 5 行の byte 数と一致（§11.3）。**共通 Python ラッパ `tools/l3_cow_pack.py`（新規 605 行）**と新規 unit 群 `tools/test_l3_cow_pack_py.py` 21 本。**`l3_cow_test` を 3 child 化**（off / on 1 MiB / **mship 4 MiB**）し、`engine/src/split/CMakeLists.txt:272-280` へ `engine/metal/src/ref_quant.cpp` + `-I engine/third_party/ggml` を組込み。engine 側は `l3_cow_pack.hpp` を include しない（`engine.cu:2911` / `engine.hpp:194` / `l3_cow.hpp:142` / `:627` はコメントのみ）ので **device は無変更** — Gate B 本則は resource 表 7,533 行 0 行差分・シンボル 3,542 不変・追加 0・SASS md5 `c900ea9d9ceede5adeee41a814250396`（14,410,335 行）0 行差分（`logs/tmp/s8z_o2b_gateB.txt` の `GATE_B=PASS`）。ただし CMake グラフ更新で host TU 5 本（`ggml.c` / `model.cpp` / `engine.cu` / `l2_banks.cu` / `sfnx.cpp`）が再コンパイルされるため **stage image は `91bec111…` → `019853e0f2928d32675a90a6eb3d7623`**（昇格先 5 ファイル 6 箇所を追随、旧 md5 残存 0）。Gate S 17 phase + `l3_cow_test` 3 child clean、Python 14 群 416 / 416。**本番 8010 は引き続き `4a37856c…`（M3c）で稼働中**
+| Phase O3-B（本節 §12） | 2027-01-02 | **HDD DeepSeek を online で焼く 3 点セット（Python のみ・C++/CUDA 非接触）**: `tools/gguf_expert_source.py`（新規 704 行・分割 GGUF v3 の `elem_type→count` 索引＋`general.alignment` 丸め後の `data_start`＋1 切片 `seek+read`＋`Q2_K`/`Q3_K`/`Q4_0`/`Q8_0`/`F32` 復号を `ref::dequant` オラクルと**ビット一致**で固定・PLE 110,595,290,592 B は 0 B・`POSIX_FADV_DONTNEED`）、`tools/swiglu_project_compress.py`（新規 363 行・`W'_gate = W_gate P` / `W'_down = Q W_down` の代数畳み込み＋SwiGLU 対称 channel 圧縮＋`check_anchor_geometry` fail-closed）、`tools/online_distill_deepseek.py`（新規 758 行・`distill.lock` → `dn=Q2_0` 9 層除外 → selective `demote` → 1 切片 → 射影 → `l3_cow_pack.pack/verify` → cos floor → **`finally` で `promote {mode:"empty"}`** → `lease_zero` 窓で install → 異常時 `revert` → `online_cow_state.json`）。`tools/l8b2_idle_loop.py` へ **cycle guard の `distill.lock`**（既定 OFF）を追加（`loop.lock` は process guard のまま）。実 HDD 実測: 7 shard 索引 633.8 ms / peak 30.8 MB・`Q2_K` 1 切片 read 500.7 ms・`Q3_K` 234.1 ms・NaN/Inf 0・射影 5120/2304 → 2560×640 guard ok・offline 1 turn 8,196 ms / blob 2,176,000 B（母艦 ledger と一致）/ cos worst 0.9633。新規 unit 14＋25＋29 本、`test_l8b2_idle_loop` 36 → 42 本。stage `019853e0…`・出荷 `443db653…`・8010 は非接触
 
 ## 9. Phase O1（オンライン蒸留 1 段目: `zeroboot` × `128 MiB bank` の `clean drop` と非 `park` 空席リフィル）
 
@@ -832,3 +833,150 @@ Phase O3-A（`xmoe_rw`）と Phase O3-B（HDD DeepSeek）が**同じ契約**で�
      `STRATA_BUILD_TESTS=OFF` なので通常は無い）。30 分ループから呼んでよい。`STRATA_L3_COW_PACK` でパスを渡せる。
   4. `IQ2_S` は heavy-tail 分布で cos 0.876（§11.3）。O3-A は視覚フォークの**実分布**を先に測って型を選ぶこと
      （母艦は層ごとに型が違うので、席の型を選ぶ権利は蒸留側にある）。
+
+---
+
+## 12. Phase O3-B（HDD DeepSeek を online で焼く: 索引だけ読み、1 切片だけ復号し、射影してから席へ返す）
+
+Phase O2-b の入口（`tools/l3_cow_pack.py`）は FP32 の 3 行列を**母艦の形**で受け取る。 teacher 側の
+`DeepSeek-V4.1-Flash-1214-GSQ-RCO-Q2_K-Fast` は 7 シャード 282.8 GiB、routed expert は
+`5120 -> 2304 -> 5120` の **`Q2_K` / `Q3_K`**（＝もう量子化済み・形が違う）。O3-B は「モデルを読む」をやめて
+**ヘッダ索引 → 1 切片だけ seek+read → 独立オラクル一致の復号 → 母艦 2560×640 への射影圧縮 → 実パッカー →
+`lease_zero` 窓で install** を Python だけで組み上げた。`engine/`（`.cu` / `.hpp` / `.cpp`）・stage image
+`019853e0f2928d32675a90a6eb3d7623`・出荷 `443db65350dbde071a851c9350f419be`・`out/run_strata_tp.sh` は
+**1 バイトも触れていない**（Gate B 本則は不変のまま再確認、§12.5）。
+
+### 12.1 分割 GGUF v3 のオンデマンド索引と 1 切片リーダー（`tools/gguf_expert_source.py`、新規 704 行）
+
+- **順序が仕様の中心**: GGUF v3 の配列値は `elem_type`(u32) **そのあと** `count`(u64)。逆に取り違えると
+  129,280 語の語彙を「要素型」として読み、ヘッダをテンソル部まで歩きすぎて索引が壊れる。`tools/l7_hints.py:102`
+  が踏み外すのと同じ箇所で、本ファイルは踏まない（テストが `{elem_type, count}` の形で固定）。
+- **`general.alignment` を丸めた場所が data section**: `parse_header()`（`:156`）は `header_end` /
+  `data_padding` / `data_start` を返す（`_aligned_data_start()` `:142`、2 のべきでなければ fail-closed）。
+  実測 shard 1 は `header_end=5,779,211` → padding 21 B → `data_start=5,779,232`、shard 4 は `17,472`。
+  テンソルの `offset` は **その `data_start` からの相対**（`read_tensor_slice()` `:540`）。この 2 点どちらか
+  一方でも間違えると、84 B の `Q2_K` block は 84 B のまま**ノイズを復号**した（実スライスで NaN 7.7% の真因）。
+- **PLE は 0 バイト**: shard 3 の `per_layer_token_embd.weight`（`IQ4_NL` `[256, 768022850]` =
+  110,595,290,592 B）は索引のみ。`_tensor_facts()`（`:430`）は復号できない型を `nbytes=None`（価格を付けない）で
+  置き、`nbytes` のあるテンソルだけ shard 実長と突合する。**read 後に `posix_fadvise(DONTNEED)`**
+  （`_drop_cache()` `:127`・try/except で保護）でページキャッシュを返す。
+- **復号は 5 型、デコーダは推測ではない**: `Q2_K`（256 values / 84 B・`:279`）、`Q3_K`（256 / 110・`:315`）、
+  `Q4_0`（`:333`）、`Q8_0`（`:347`）、`F32`（`:355`）を `engine/metal/src/ref_quant.cpp`（`ref::dequant`）を
+  そのままビルドした独立オラクルと **uint32 ビット完全一致**で固定（random finite / random raw / all-zero /
+  all-ones。実 HDD 切片 6 本も `bit_equal=True`・`nonfinite=0`）。他の型（実ファイルに 1 層ある `Q4_K` など）は
+  例外なく**名前の付いた拒否**。
+
+実測（読み取り専用・`CUDA_VISIBLE_DEVICES=""`・1 プロセス）:
+
+| 観点 | 実測 |
+|---|---|
+| 7 シャード索引（初回・冷） | **633.8 ms** / peak RSS **30,800 KB**（`--list`・PLE 読込 0 B） |
+| 同 HDD 2 回目（オーケストレータ内の索引） | 119.2 ms |
+| 検出 | `deepseek41` / `block_count=40` / `embedding_length=5120` / `expert_feed_forward_length=2304` / `expert_count=384` |
+| expert 層 | **40 層**、読みえる **39 層**（layer 23 は `ffn_down_exps` が `Q4_K`=type 12 で拒否） |
+| 型分布 | gate/up: `Q2_K`×37・`Q3_K`×3／down: `Q2_K`×29・`Q3_K`×10・`Q4_K`×1 |
+| `Q2_K` 1 切片（layer 0 expert 3） | 3 × **3,870,720 B**、read **500.7 ms**、復号 `(2304,5120)`×2 + `(5120,2304)`、**NaN/Inf 0**、peak RSS 287,564 KB |
+| `Q3_K` 1 切片（layer 25 expert 3） | 3 × **5,068,800 B**、read **234.1 ms**、同形状、**NaN/Inf 0**、peak RSS 367,952 KB |
+
+### 12.2 異次元 SwiGLU 射影圧縮（`tools/swiglu_project_compress.py`、新規 363 行）
+
+- 畳み込みは**重み側**で行う（`W'_gate = W_gate P`・`W'_up = W_up P`・`W'_down = Q W_down`）。tap が無ければ
+  `P` / `Q` は上位次元の truncated identity（`fit_projections()` `:150`）、tap があれば **ridge 最小二乗**
+  （`_ridge_fit()` `:126`・行数不足と rank 不足は拒否）。母艦次元は packer に聞きに来ている
+  （`MOTHER_SHIP` → `ANCHOR` `:55`。2560 / 640 / 2560 を自分の口で言わない）。
+- **FF 幅は SwiGLU の 1 本**なので `gate` 行・`up` 行・`down` 列を**同一 index** で動かす
+  （`select_ff_channels()` `:199`）。寄与は `sqrt(|gate|²+|up|²) × sqrt(|down 列|²)`（ loud な中間で silent な出口は
+  残差へ届かない）、tie は channel id 昇順で決定的、保持 index 自体は昇順（ guest の並びを勝手に並べ替えない）。
+  不足はゼロ埋め（padding は末尾だけ）、`src_ff == anchor_ff` は等しいまま。
+- `check_anchor_geometry()`（`:75`）が **正整数次元一致・全要素有限・ゼロ崩壊なし**を fail-closed で見る。
+  「selected なのに全 0 の行」は *その channel の寄与が落とされた次元にあった* ということなので拒否
+  （padding 末尾の 0 行は許可）。Phase O3-A の `xmoe_rw/src/xmoe_rw/fork_swiglu_bridge.py:1051` と同じ規則。
+
+実測: layer 25 expert 5（`Q3_K`）の 5120/2304/5120 → **2560×640** 射影 **5,984.6 ms**（read 184.4 ms）、
+`guard=ok`・`live_rows=640`・`padding_rows=0`、640/2304 選抜の境界は
+`score_min_kept 3.43888 > score_max_dropped 3.43864`、peak RSS 372,628 KB。
+
+### 12.3 HDD online 蒸留オーケストレータ（`tools/online_distill_deepseek.py`、新規 758 行）
+
+`run()`（`:494`）の順序はこうで、**順序そのものが検証対象**（テストは呼ばれた順のリストを assert する）:
+
+1. `DistillLock`（`:81`）を `LOCK_EX | LOCK_NB` で取得。競合（`EAGAIN`/`EWOULDBLOCK`/`EACCES`）は
+   **error ではなく skipped**、HTTP は 1 発も打たない。解放は `finally`、ロックファイルは unlink しない。
+2. `seat_plan()`（`:188`）— 母艦 ledger（`native_row_types()` `:143`）が `dn=Q2_0(42)` と書く層を
+   **パッカーを呼ぶ前に**除外（`expert_fill.hpp:187` の 32-value cut 拒否層）、このファイルが復号できない層・
+   ledger に無い層・`--max-seats` を超える席も理由付き拒否として telemetry へ。
+3. `POST /v1/l2/demote`（`demote_bank()` `:297`）は `all=false` + `target_free_mib`（既定 256）だけの selective。
+   503・失敗なら **何も書かず aborted**、ただし 5 に進む。
+4. 1 切片読む → 射影＋幾何検証 → `l3_cow_pack.pack()`（**card slice をここで名乗る** — cos walk が同じ slice を
+   読めるように）→ `verify()` → `reconstruction_cosine()`（`:365`・blob を card-major に読み戻して
+   `gguf.quants.dequantize`、**6 本の worst** を floor と突合）。floor 未満なら **install へ行かない**。
+5. **例外・失敗を問わず `finally` で `POST /v1/l2/promote {"all": true, "mode": "empty"}`**
+   （`promote_empty()` `:309`・有限 3 回 retry・backoff）。物理ページを空席で返すのが目的。
+6. `promote` が ok で**lease_zero 窓**に来たときだけ `l3_cow_pack.install()`。`409 lease` は
+   *retryable（skipped）*、`400 FNX_L3_COW_MIB=0` は *unavailable（skipped）*、それ以外は rejected。
+   どちらも**描画も推論も止めない**。
+7. `--post-health` を付けたturn だけ `GET /health` を叩き、200 でなければ `revert row="card:layer:expert"` を
+   **両カード分**発行して原本へ戻す（`action="reverted"`）。
+8. 状態は既存 `l8b2_idle_loop.py` の `state.json` と**分離**した `online_cow_state.json`
+   （`write_state()` `:465`・tmp→os.replace 原子・generation 増加・直近 64 turn）。
+
+実測（実 HDD・実 packer・`--offline`・layer 0 expert 3・`IQ3_XXS + IQ4_NL`）:
+
+| 観点 | 実測 |
+|---|---|
+| turn 全体 | `action=staged` / `ok=true` / **elapsed 8,196 ms** / peak RSS **300,832 KB** |
+| 射影 | `src 5120/2304/5120 → anchor 2560×640`、`mode=truncated_identity`、`guard=ok`、`live_rows=640` |
+| 量子化 | `rows=2`（TP=2）、**blob 2,176,000 B**＝母艦 ledger の layer 0 `blob_bytes` と一致、row `gu 627,200 B` + `dn 460,800 B` |
+| 再構成 cos | **worst 0.963343**（card0 `up`）／gate 0.9634–0.9636・down 0.9967、floor 0.90 を越えて pass |
+| `verify()` | packer 自身の verify `ok=True`（checksum 全一致） |
+| 後始末 | work dir（manifest / blob）は turn 末に自動削除、`online_cow_state.json` generation 1 |
+
+生の capture（5 本の `/usr/bin/time -v` と JSON 5 本）は `logs/tmp/s8z_o3b_hdd_smoke.txt` に集約した
+（`/tmp` の scratch は turn 末に全削除、実 HDD 側は読み取り専用で mtime 不変）。
+
+### 12.4 30 分ループとの協調: `loop.lock` は process guard、`distill.lock` は cycle guard
+
+`tools/l8b2_idle_loop.py` の `LoopLock`（`:146`）は **main が起動時に取ってループの生涯ずっと持つ**
+プロセス二重起動防止の鍵だった。蒸留側がこの鍵を共有すると **30 分間シャットアウト** になる（逆に蒸留の窓を
+30 分ループが握ると HDD 切片の读取が詰まる）。そこで**鍵を分けた**:
+
+- `loop.lock`（不変）: 起動時のみ・生涯保持。**二重起動防止**。
+- `distill.lock`（新規 `DistillLock` `:200`・既定 OFF・`--distill-lock` / `L8B2_DISTILL_LOCK_PATH`）:
+  **cycle の write half だけ**保持（`_in_shared_window()` `:675`）。idle proof（`GET /metrics`・ドア 2 本・
+  `nvidia-smi`）は read-only なので窓を取らない。sleep / cooldown 中は空いている。
+- 競合時 `action="skipped"`・`streak_errors` も `streak_no_promote` も**動かさない**（隣が窓を握っているのは
+  交互であり障害ではない）。解放は `finally`。ファイルは unlink しない。
+- `xmoe_rw` の `XMOE_RW_DISTILL_LOCK_PATH`（Phase O3-A）と `tools/online_distill_deepseek.py --lock-path`
+  （`STRATA_DISTILL_LOCK_PATH`）**同じ 3 者が同じ 1 ファイル**を指して順番待ちできる。既定が空なので
+  既存の 30 分ループの挙動と `state.json` スキーマは無変更。
+
+### 12.5 検証と Phase O4 への申し送り
+
+- **新規 Python 単体（すべて `CUDA_VISIBLE_DEVICES=""`・1 プロセス直列・`nice -n 19`）**:
+  `tools/test_gguf_expert_source.py` **14 本**（合成 GGUF で `elem_type→count`・alignment 丸め・1 切片の
+  file offset・PLE スキップ・overlap 拒否・半モデル拒否＋ `ref::dequant` を scratch ビルドした独立オラクルと
+  の**ビット一致**）、`tools/test_swiglu_project_compress.py` **25 本**（tap 無しは slicing と一致・tap 有り代数を
+  tap 状態実測で grading・channel 選抜の決定性／activity・`check_anchor_geometry` の全拒否）、
+  `tools/test_online_distill_deepseek.py` **29 本**（lock 競合・`dn=Q2_0` 9 層除外・座席予算・demote 503・
+  `409 lease`・`MIB=0` unavailable・cos 下限未達・`post_health` 500 → revert 2 行・順序 assert・
+  state generation／原子書込・cos の walk が byte を踏まれた blob に反応すること）、
+  `tools/test_l8b2_idle_loop.py` へ **6 本追加**（36 → **42 本**・`distill.lock` 協調）。
+- **Python 回帰全群＋ docs 整合**（`bash logs/tmp/s8z_o3b_py.sh` → `logs/tmp/s8z_o3b_py.txt`）と保護確認
+  （`engine/` 差分 0・stage / 出荷 / launcher md5・8010 `GET /health` のみ・`xmoe_rw` 非接触）は
+  `logs/tmp/s8z_o3b_protect.txt` に記録した。
+- **申し送り（Phase O4・実機）**:
+  1. 実機で online bake を走らせるには **`--base-url http://127.0.0.1:8010` を付けて** `run()` を呼ぶだけ
+     （`--offline` は staging 止まり）。ただし engine 側が `FNX_L3_COW_MIB` を**非 0 で起動**している必要が
+     ある（既定 0 の 8010 に install を投げると 400 `unavailable` になり、それは正しく skipped になる）。
+  2. `--packer` を渡さない場合 `find_packer()` は `build_sm75/src/split/split_l3_cow_pack` を探す（既定の
+     `STRATA_BUILD_TESTS=OFF` ツリーには**無い**）。実機運用は `STRATA_L3_COW_PACK` か `--packer` で明示こと
+     （`build_packer()` は `nice` 付き g++ 1 プロセス・2.5 s・peak 236 MB）。
+  3. tap 無し射影（truncated identity）は**母艦 2560 本を guest の先頭 2560 本とみなす**規約である。実母艦と
+     DeepSeek の hidden 軸が同じ意味を持つ保証はないので、O4 で **tap（`h_pre` / `h_post`）を採れるなら採って**
+     `fit_projections(taps=...)` の ridge 経路で測ること（cos は 0.963 で floor 0.90 越え＝量化誤差だけを見ると
+     合格。圧縮誤差（2304→640 本）は別の数字で、生成物の語彙／画質 side A/B でのみ評価できる）。
+  4. 1 turn の実測 8.2 s・peak 294 MB は**読み取り専用**。HDD が 5400 rpm で 3 切片同時に回転する時間帯は
+     read が伸びるので、`--max-seats` は 1 のまま 30 分窓に 1 席が妥当（`IQ2_S` の heavy-tail 問題も含め
+     §11.5 の申し送り 4 は生きている）。
+  5. 30 分ループへ組み込むには `L8B2_DISTILL_LOCK_PATH` と `STRATA_DISTILL_LOCK_PATH`（と
+     `XMOE_RW_DISTILL_LOCK_PATH`）を**同一パス**で export する。既定はすべて空＝誰も待たない。
