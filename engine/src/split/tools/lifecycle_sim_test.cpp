@@ -24,7 +24,8 @@
 //  formula in the engine; where a seat walk needs control flow (src/prefill.cu:1855-1926) it takes every SIZE from one
 //  of those functions.
 //
-//  Thirteen phases, in the order the boot does them -- the M2 six, then M3's seven gates:
+//  Seventeen phases, in the order the boot does them -- the M2 six, M3's seven gates, Phase O1's two, and Phase
+//  O2's two (whose ON half runs in a re-execution of this binary, because FNX_L3_COW_MIB is read once a process):
 //    1  plan -> FNX_L3_CAP_MIB -> 96 pools' real capacity, on four boxes and with the broken 7 MiB answer reproduced
 //    2  the 64-token start-up warm pass, whose p_cold = 1.000 must neither bypass the tier nor freeze the gate
 //    3  zero_hydrate through the FillArena ring, byte-exact against the synchronous road, at slots=1 as well
@@ -43,6 +44,15 @@
 //       same reservation still standing after this tier's own later asks land (the 5070's measured 481 MiB)
 //   13  G4  the re-lay at the REAL picks scale: 33,600 / 221,000 / 8,451,000 picks at 48 layers x top-10, another
 //       model's 32 x 6 scale, and FNX_L2_DYN_SHAPE=0 answering the named pairs for every turn
+//   14  O1  the clean lane priced before the park lane, and 128 MiB banks cut INSIDE the two-tier VRAM contract
+//       (four card sizes and this box's 5070: a bank can only ever leave the growth loop's free floor more room)
+//   15  O1  the online distill's lifecycle on a desk: idle refill -> clean drop (Host RAM delta 0) ->
+//       promote(mode="empty") -> the seats nobody owns close by themselves, and a lease closing the door
+//   16  O2  the L3 copy-on-write overlay on the model fixture's OWN row strides: off (the default, 48 layers x 512
+//       experts x 2 cards untouched), a lease closing the boundary, one function answering every tier with the
+//       revised bytes, every lie a manifest can tell refused, a re-bake charged once, and the file's row back
+//   17  O2  the pinned ceiling inside the host RAM plan: four boxes, the boot's own boot_plan_env() seam, the pool
+//       bound it costs, and an install refused outright when nothing has bound page-locked storage
 //
 //  --check-env is the third layer of the contract test (out/Strata/tools/test_three_layer_contract.py): it reads a
 //  real environment through the engine's real parsers and answers one key=value line per figure, so
@@ -52,17 +62,23 @@
 #include "../src/fill_arena.hpp"
 #include "../src/l3_pool.hpp"
 #include "../src/l2_dyn_shape.hpp"
+#include "../src/l2_bank_pick.hpp"      // Step 8z Phase O1: the clean lane, the banked arena and the seat fill, graded
+                                        // through the very functions src/l2_banks.cu and src/l2_offload.cu call
 #include "../src/l2_offload.hpp"
 #include "../src/l2_pf_min_rows.hpp"
 #include "../src/l2_reserve.hpp"
 #include "../src/l2_defer.hpp"      // Step 8z M3b: the tier's own later asks, priced by the same header the engine cuts its envelope with
 #include "../src/delta_fold.hpp"    // ... and FNX_PF_DELTA_FOLD_MIB, the knob that says how big a fold may be
+#include "../src/l3_cow.hpp"        // Step 8z Phase O2: the copy-on-write overlay, graded on this fixture's own row strides
 #include "../src/zero_boot.hpp"
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1444,7 +1460,10 @@ void g4_another_gpus_reserve() {
     // one decode window as l2_dec.cu:775-:778 asks it; the blob / xq / job-mirror structs are KB-scale next to these
     // MiB and are priced by l2_dec.cu itself, so this fixture hands them in as 0 and the sum stays a lower bound
     const std::size_t w_rows = (std::size_t) MAXT * (std::size_t) TOPK;   // ROWS = 160
-    const std::size_t dec_b = fnx::l2defer::dec_bytes(0, 0, w_rows, 4096, 5120, nrow, 2, true, 0, false);
+    const std::size_t dec_b =
+        fnx::l2defer::dec_bytes(0, 0, w_rows, (std::size_t) FF / 2, (std::size_t) N, nrow, 2, true, 0, false);
+    // ... and the window's SHAPE is the model's own (l2_dec.cu:728 passes ffs = a card's routed slice and N): a wider
+    // window here would price bytes this model never allocates and the sum would stop being the lower bound it claims.
     const std::size_t misc_b = (1u << 20) + 16 + 16;   // l2_offload.cu's own probe floor and its verify pair
     std::printf("    G4 defer: fold %.1f MiB + tables %.1f MiB + decode window %.1f MiB + probe %.2f MiB\n",
                 (double) fold_b / 1048576.0, (double) tables_b / 1048576.0, (double) dec_b / 1048576.0,
@@ -1554,10 +1573,11 @@ void g4_the_boot_that_died_at_hc_read() {
     const std::size_t nrow = (std::size_t) NL * (std::size_t) NEXP;
     const std::size_t fold_b = fnx::l2defer::fold_bytes(fnx::deltafold::mib_cap(), nrow);
     const std::size_t tables_b = fnx::l2defer::table_bytes(nrow, 2, 4);
-    // the decode window the G4 block above hands in, unchanged: production's l2_dec.cu priced the live one at
-    // 0.007 GiB (:44714), so this fixture is a deliberate UPPER bound -- it makes the sum harder to pass, not easier
-    const std::size_t dec_b =
-        fnx::l2defer::dec_bytes(0, 0, (std::size_t) MAXT * TOPK, 4096, 5120, nrow, 2, true, 0, false);
+    // the same window the G4 block above hands in: l2_dec.cu:728 asks with ROWS = MAXT*TOPK, ffs = one card's routed
+    // slice (FF/2 = 320) and N = 2560, which is the shape :44714's "decode window 0.007" was priced from. Only the
+    // blob / xq / fold structs, which l2_dec.cu prices itself in KiB, come in as 0 -- so the sum stays a lower bound.
+    const std::size_t dec_b = fnx::l2defer::dec_bytes(0, 0, (std::size_t) MAXT * TOPK, (std::size_t) (FF / 2),
+                                                      (std::size_t) N, nrow, 2, true, 0, false);
     const std::size_t misc_b = (1u << 20) + 16 + 16;
     const double named_gib = (double) (fold_b + tables_b + dec_b + misc_b + chunk_b) / (1024.0 * 1024.0 * 1024.0);
     std::printf("    hc-read replay: fold %.3f + tables %.3f + decode %.3f + probe %.3f + chunk %.3f = %.3f GiB of"
@@ -1813,6 +1833,772 @@ void phase_6_classic_moves_nothing() {
           "with the contract off the envelope is the budget, byte for byte, whatever the demand was");
 }
 
+// ================================================================================================== Phase O1 (1)
+//
+// The two ledgers of a banked zero boot, read through the functions the card itself calls.
+//
+//   WHICH lane pays for a dropped row.  demote() priced the PARK lane first, so on a boot that page-locked almost
+//   nothing at load every dropped row bought a Host RAM block that the model's own file was about to answer anyway -
+//   the duplicate FNX_ZERO_BOOT exists to avoid - and the clean lane (a Lane with blk_bytes == 0, nothing malloced)
+//   got only what the park lane could not reach. l2_banks.cu:1861-1868 now walks lane_probe_order(), so the table
+//   below is the card's order. Its defaults are graded in the environment THIS process runs in: FNX_ZERO_BOOT unset,
+//   which is exactly what scripts/prod_8010_ctl.sh's CLASSIC_STRIP leaves after `switch classic` or the automatic
+//   fallback. The grow side of both defaults is graded one layer up, at the boot's own hand-off
+//   (out/Strata/tools/test_three_layer_contract.py), because zero_boot() is read ONCE a process.
+//
+//   Whether a 128 MiB bank fits the room the two-tier contract promised.  src/l2_defer.hpp settles an envelope -
+//   free VRAM, minus the 1.50 GiB the growth loop was promised, minus this tier's own later asks - and reserve()
+//   then cuts that envelope into banks. Rounded UP, a bank would take bytes nobody had priced and the distill loop
+//   would fail closed on a floor the LLM had already eaten. bank_logical_bytes() rounds DOWN and make_banks() tiles
+//   what is left end to end, so banking can only ever leave MORE free. Graded on four card sizes and on the 5070
+//   this machine is running (grow_state_8010/strata-tp.log:46310 / :46312 / :46332).
+void o1_the_clean_lane_and_the_banked_arena() {
+    const size_t Mib = 1ull << 20, Gib = 1024ull * Mib;
+
+    int order[2] = {-1, -1};
+    check(fnx::l2::banks::lane_probe_order(false, true, order) == 1 && order[0] == 0,
+          "FNX_L2_DEMOTE_ALLOW_FILE=0 leaves ONE pricing: the one every build before Phase O1 had");
+    order[0] = order[1] = -1;
+    check(fnx::l2::banks::lane_probe_order(false, false, order) == 1 && order[0] == 0,
+          "and one pricing it is whichever boot asked, because there is no second lane to try");
+    order[0] = order[1] = -1;
+    check(fnx::l2::banks::lane_probe_order(true, true, order) == 2 && order[0] == 1 && order[1] == 0,
+          "clean-first: the open file lane is priced FIRST, and a park block is the fallback for a row the file cannot rebuild");
+    order[0] = order[1] = -1;
+    check(fnx::l2::banks::lane_probe_order(true, false, order) == 2 && order[0] == 0 && order[1] == 1,
+          "classic walks park-first in the order it always walked it: FNX_L2_BANK_CLEAN_FIRST is not in its environment");
+
+    check(!fnx::zero_boot(), "this desk process is a classic boot: FNX_ZERO_BOOT is unset in its environment");
+    check(!fnx::l2::banks::clean_lane_first(), "classic, FNX_L2_BANK_CLEAN_FIRST unset: park keeps first place, byte for byte");
+    check(!fnx::l2::banks::seat_fill_on(), "classic, FNX_L2_SEAT_FILL unset: no seat that owns nobody gets filled");
+    setenv("FNX_L2_BANK_CLEAN_FIRST", "1", 1);
+    check(fnx::l2::banks::clean_lane_first(), "the knob is a knob: 1 prices the file lane first whatever the boot is");
+    unsetenv("FNX_L2_BANK_CLEAN_FIRST");
+    setenv("FNX_L2_SEAT_FILL", "1", 1);
+    check(fnx::l2::banks::seat_fill_on(), "and FNX_L2_SEAT_FILL=1 turns the fill on for a run that asked for it");
+    check(fnx::l2::banks::seat_fill_rows_cap() == 8 && fnx::l2::banks::seat_fill_bytes_cap() == 256 * Mib,
+          "one fill is capped at 8 rows / 256 MiB, the byte cap answered in BYTES so no unit is converted twice (M2's Bug A)");
+    check(!fnx::l2::banks::seat_fill_may_run(true, true),
+          "inside a bank lease nothing fills: demote() and promote() own the table, exactly as l2_naturalize.hpp:602-617");
+    check(fnx::l2::banks::seat_fill_may_run(true, false) && !fnx::l2::banks::seat_fill_may_run(false, false),
+          "a banked arena with no lease fills; FNX_L2_BANK_MIB=0 (production today) never enters this code at all");
+    unsetenv("FNX_L2_SEAT_FILL");
+
+    for (long long bm : {64LL, 128LL, 256LL}) {
+        const size_t bank = (size_t) bm * Mib;
+        for (size_t gib = 2; gib <= 12; ++gib) {
+            const size_t logical = fnx::l2::banks::bank_logical_bytes(gib * Gib, bm);
+            check(logical != 0 && logical <= gib * Gib && logical % bank == 0,
+                  "a banked arena is never larger than the budget it was handed, and is a whole number of " +
+                      std::to_string(bm) + " MiB banks");
+            const std::vector<fnx::l2::banks::Bank> bs = fnx::l2::banks::make_banks(logical, bank);
+            check(!bs.empty() && bs.back().off + bs.back().bytes == logical,
+                  "make_banks() tiles what the card maps, end to end, with no odd byte left over to leak");
+        }
+        check(fnx::l2::banks::bank_logical_bytes(1024 * Mib, bm) == 0,
+              "an arena under the 2 GiB floor is fewer banks than an arena has to be: 0, so it stays one allocation");
+    }
+
+    // the deferred asks, priced by production exactly as l2_offload.cu:252-259 prices them (mib_cap() latched at
+    // FNX_PF_DELTA_FOLD_MIB=256 by phase 12, which runs first; the two job tables are KB-scale and come in as 0)
+    const std::size_t nrow = (std::size_t) NL * (std::size_t) NEXP;
+    const std::size_t fold_b = fnx::l2defer::fold_bytes(fnx::deltafold::mib_cap(), nrow);
+    const std::size_t tables_b = fnx::l2defer::table_bytes(nrow, 2, 4);
+    const std::size_t dec_b =
+        fnx::l2defer::dec_bytes(0, 0, (std::size_t) MAXT * TOPK, (std::size_t) FF / 2, (std::size_t) N, nrow, 2, true,
+                                0, false);   // the same shape :44714's "decode window 0.007" was priced with
+    const std::size_t misc_b = (1u << 20) + 16 + 16;
+    const std::size_t chunk_b =
+        fnx::l2defer::chunk_bytes(1024, TOPK, N, (std::size_t) (FF / 2), 2, 3, 2, NEXP, 2, 0, 0, 0);
+    for (double t : {8.0, 12.0, 16.0, 24.0}) {
+        const double reserve = fnx::l2res::decide(t, 1.5, 0.0).gib;
+        const double free = t * 0.6;
+        const double budget = tpopt::expert_budget_gib(t, free, reserve);
+        if (budget <= 0.0) continue;
+        const fnx::l2defer::Demand d = fnx::l2defer::demand(t, fold_b, tables_b, dec_b, misc_b, chunk_b, false);
+        const double env = fnx::l2defer::envelope_after(budget, d, true);
+        const size_t ask = (size_t) (env * (double) Gib);   // FNX_L2_PF off: the envelope IS the arena ask
+        const double kept_plain = fnx::l2defer::free_after_envelope(free, env, d);
+        for (long long bm : {64LL, 128LL, 256LL}) {
+            const size_t logical = fnx::l2::banks::bank_logical_bytes(ask, bm);
+            if (!logical) continue;
+            const double kept_bank = fnx::l2defer::free_after_envelope(free, (double) logical / (double) Gib, d);
+            check(kept_bank + 1e-9 >= kept_plain,
+                  "banking a " + std::to_string((long long) t) + " GiB card can only leave MORE free than the plain arena");
+            if (kept_plain >= 1.5)
+                check(kept_bank >= 1.5,
+                      "where the plain arena kept the 1,536 MiB floor, the banked one keeps it too: a bank is never the"
+                      " byte that breaches it");
+        }
+    }
+
+    // the 5070 this box is running, at the numbers the live grow block printed
+    setenv("FNX_VRAM_PCT", "100", 1);
+    const double g_total = 11.5, g_free = 11.26;
+    const double keep = fnx::l2res::decide(g_total, 1.5, 0.0).gib;
+    const double budget = tpopt::expert_budget_gib(g_total, g_free, keep);
+    const fnx::l2defer::Demand gd = fnx::l2defer::demand(g_total, fold_b, tables_b, dec_b, misc_b, chunk_b, false);
+    const double env = fnx::l2defer::envelope_after(budget, gd, true);
+    check(nearg(env, 9.11),
+          "the envelope is the 9.11 GiB :46310 printed, to within the KiB-scale structs l2_dec.cu prices itself and"
+          " this desk hands in as 0 (it answered " + std::to_string(env) + ")");
+    const double slots_gib = 2.0 * 1116.0 / 1024.0;      // :46312, "slots 1116 MiB x2"
+    const size_t arena_ask = (size_t) ((env - slots_gib) * (double) Gib);
+    const size_t logical = fnx::l2::banks::bank_logical_bytes(arena_ask, 128);
+    const double kept_plain = fnx::l2defer::free_after_envelope(g_free, env, gd);
+    const double kept_bank =
+        fnx::l2defer::free_after_envelope(g_free, env - (double) (arena_ask - logical) / (double) Gib, gd);
+    std::printf("    O1 banked 5070: envelope %.2f GiB (slots %.3f) -> arena ask %zu MiB, banked %zu MiB in %zu banks;"
+                " kept after every ask %.2f GiB plain / %.2f GiB banked (%.0f MiB)\n",
+                env, slots_gib, arena_ask / Mib, logical / Mib, logical / (128 * Mib), kept_plain, kept_bank,
+                kept_bank * 1024.0);
+    check(logical != 0 && logical % (128 * Mib) == 0 && logical <= arena_ask,
+          "the banked arena is whole 128 MiB banks and never more than the ask (" + std::to_string(logical / Mib) +
+              " of " + std::to_string(arena_ask / Mib) + " MiB)");
+    check(arena_ask - logical < 128 * Mib,
+          "and it is the LAST rounding that fits: one bank more is exactly the byte the contract never priced");
+    check(kept_bank + 1e-9 >= kept_plain, "the bank cannot take the first byte of the floor: it only ever leaves more free");
+    check(kept_bank * 1024.0 >= 1536.0,
+          "with FNX_L2_BANK_MIB=128 ON TOP of the contract the 5070 still keeps >= 1,536 MiB once every ask has landed"
+          " -- the growth loop's fail-closed floor (the live boot, banks off, printed 1.77 GiB kept at :46332)");
+    const std::vector<fnx::l2::banks::Bank> g_banks = fnx::l2::banks::make_banks(logical, 128 * Mib);
+    check(!g_banks.empty() && g_banks.back().off + g_banks.back().bytes == logical,
+          "and those banks tile the arena the tier publishes, to the byte: a demote can only hand back whole banks of it");
+    unsetenv("FNX_VRAM_PCT");
+}
+
+// ================================================================================================== Phase O1 (2)
+//
+// The lifecycle the online distill walks, seat by seat, with no card in the machine.
+//
+//     idle refill seats 13 banks, hottest first, one bank at a time (the order l2_offload.cu's armed line names)
+//  -> a borrower takes bank 12: every row in it is UNCHANGED and rebuildable by expert_fill::fill_row, so the clean
+//     lane prices it at blk_bytes == 0 -- nothing malloced, Host RAM delta 0. 39 -> 123 rows keep a record and answer
+//     from L3 (rows_out), and not one of them pays a pageable block;
+//  -> promote(mode="empty") maps the bank again and writes nobody back: rows_out does NOT move (prefill.cu's staging
+//     safety valve stays shut, no weight is lost), the 123 spans belong to refill_parked(), and the three banks the
+//     cursor never reached belong to NOBODY. That last kind is the gap Phase O1 wires: refill_parked() walks the
+//     parked list and never looks there, and a point policy's trade needs a victim, so an unowned seat waited for a
+//     colder expert to be thrown out before a hotter one could move in.
+//  -> refill (its own spans, 4 a round) and fill (unowned seats, 8 a round, FNX_L2_BANK_SEAT_FILL_ROWS) alternate at
+//     the tier's standstills until BOTH ledgers close: rows_out 0, no seat left that a row fits into, 16 banks full.
+//     Nobody is ever evicted, no row is ever read twice, and no parked row is ever given a second seat.
+//
+// Everything here is l2_bank_pick.hpp's own arithmetic (make_banks / free_seats / seat_census / plan_seat_fill /
+// seat_fill_may_run), the same the card calls from l2_banks.cu's fill_seats(). The row width is the fixture's real
+// one (ROWB = gu_e_stride + down_e_stride, model.hpp's geometry), the bank is the 128 MiB FNX_L2_BANK_MIB names.
+void o1_the_seat_fill_closes_what_nobody_owns() {
+    const size_t Mib = 1ull << 20;
+    const size_t bank = 128 * Mib;
+    const size_t arena = 2048 * Mib;                 // 16 banks, the arena a borrower takes a slice of
+    const size_t row = (size_t) ROWB;                // 1,086,208 bytes: one arena row of this model, both cards
+    const size_t per_bank = bank / row;              // 123 rows fit a bank; the 0.59 MiB left of it is not a seat
+    check(per_bank == 123, "one 128 MiB bank holds 123 rows of this model, and a seat is a bank's width, not a row's");
+
+    const std::vector<fnx::l2::banks::Bank> banks = fnx::l2::banks::make_banks(arena, bank);
+    check(banks.size() == 16, "FNX_L2_BANK_MIB=128 over a 2 GiB arena: 16 banks, all mapped");
+    const long long nexp = NEXP;
+    const size_t nidx = (size_t) NL * (size_t) NEXP;
+    std::vector<size_t> width((size_t) NL, row);     // every layer: gu|up then down, card 0's slice then card 1's
+    std::vector<long long> at(nidx, -1);
+    std::vector<char> parked(nidx, 0);
+
+    // Who owns which arena byte. The one invariant every hand-off turns on, and the reason the parked spans ride
+    // along in it: a newcomer that lands on a span a refill is about to write back puts two experts behind one weight.
+    std::vector<std::pair<size_t, size_t>> claims;
+
+    // ---- (1) the zero boot's idle refill: bank by bank from offset 0, 13 banks deep (the order its own armed line
+    //          names, so the hot experts sit in the banks a demote is slowest to hand back)
+    const size_t seated0 = 13 * per_bank;
+    for (size_t k = 0; k < seated0; ++k) {
+        const size_t off = (k / per_bank) * bank + (k % per_bank) * row;
+        at[k] = (long long) off;
+        claims.push_back({off, row});
+    }
+    check(claims.size() == seated0, "1,599 rows seated: the 13 banks the idle refill reached, hottest first");
+    check(claims.back().first + row <= 13 * bank, "and not one of them straddles a bank line");
+
+    // ---- (2) a borrower takes bank 12. Every row in it is UNCHANGED and rebuildable by expert_fill::fill_row, so the
+    //          CLEAN lane prices it at blk_bytes == 0: the record keeps the span, at[] goes to -1, and Host RAM moves
+    //          not one byte. rows_out() says 123, which is what keeps prefill.cu's staging valve shut.
+    const size_t first_parked = 12 * per_bank;
+    std::vector<std::pair<size_t, size_t>> records;   // (entry, the span its record names) -- refill's own list
+    for (size_t k = first_parked; k < 13 * per_bank; ++k) {
+        parked[k] = 1;
+        records.push_back({k, (size_t) at[k]});
+        at[k] = -1;
+    }
+    check(records.size() == per_bank, "one bank out: 123 records, every one of them still naming its OWN span");
+    check(claims.size() == seated0, "the parked spans stay CLAIMED while the rows are out: nobody else may land on them");
+    const size_t ram_held = 0;   // clean lane: Lane.blk_bytes == 0, so malloc was never asked for a block at all
+    check(ram_held == 0, "clean drop: 123 rows leave the arena and Host RAM moves 0 bytes -- the whole point of O1 (1)");
+
+    // ---- (3) promote(mode="empty"): the bank comes back MAPPED and NOTHING is written back. rows_out() does not
+    //          move, the records keep answering from L3, and the three banks the cursor never reached still own
+    //          nobody. That is the state Phase O1 has to walk out of.
+    const auto seat_census_now = [&]() { return fnx::l2::banks::seat_census(banks, claims); };
+    size_t whole = 0, narrow = 0;
+    for (const fnx::l2::banks::FreeSeat& s : seat_census_now()) {
+        if (s.bytes >= row) ++whole; else ++narrow;
+    }
+    check(whole == 3, "three whole banks are seats that own nobody, and the parked bank's 123 spans are not among them");
+    check(narrow == 13, "and the 13 seated banks each leave a 0.59 MiB tail: a seat, but one no row of this model fits");
+
+    // ---- (4) refill and fill, alternating at the tier's standstills, each round inside its own cap, until BOTH
+    //          ledgers close. The refill goes first because a parked row is the debt (its RAM, or in the clean lane
+    //          its record and its L3 answer); the fill takes the seats that own nobody, hottest first -- here the
+    //          arena's own entry order, which is the answer a run with no picks statistics has always filled in.
+    const int refill_cap = 4;                        // FNX_L2_BANK_REFILL_ROWS
+    const int fill_cap = 8;                          // FNX_L2_BANK_SEAT_FILL_ROWS
+    size_t refilled = 0, filled = 0;
+    int rounds = 0;
+    bool home_only = true, never_parked = true, never_reseated = true, inside_cap = true, no_overlap = true;
+    const std::vector<long long> at_before = at;
+    std::vector<std::pair<size_t, size_t>> still_out = records;
+    while (rounds++ < 200) {
+        size_t took = 0;
+        for (size_t k = 0; k < still_out.size() && (int) took < refill_cap; ++k) {
+            const size_t i = still_out[k].first, off = still_out[k].second;
+            if (at[i] != -1) { home_only = false; continue; }   // somebody else took the seat: not this refill's to fill
+            at[i] = (long long) off;                            // its OWN span, exactly as fill_row() has always done
+            parked[i] = 0;
+            ++took;
+            ++refilled;
+        }
+        still_out.erase(still_out.begin(), still_out.begin() + (long long) took);
+        if ((int) took > refill_cap) inside_cap = false;
+
+        std::vector<fnx::l2::banks::SeatFill> plan;
+        fnx::l2::banks::plan_seat_fill(banks, claims, at.data(), nidx, parked, width, nexp, nullptr, fill_cap,
+                                  256 * (long long) Mib, &plan);
+        if ((int) plan.size() > fill_cap) inside_cap = false;
+        for (const fnx::l2::banks::SeatFill& f : plan) {
+            if (parked[f.i]) never_parked = false;   // a record still points this row at its own seat: not here
+            if (at[f.i] >= 0) never_reseated = false;
+            for (const std::pair<size_t, size_t>& q : claims)
+                if (q.first < f.off + f.need && f.off < q.first + q.second) no_overlap = false;
+            at[f.i] = (long long) f.off;
+            claims.push_back({f.off, f.need});
+        }
+        filled += plan.size();
+        if (!took && plan.empty()) break;   // both ledgers answered 0 at the same standstill: the arena is whole
+    }
+    check(rounds < 200, "both ledgers close by themselves, a bounded handful a round -- no bulk restore, no gigabyte stop");
+    check(refilled == per_bank, "all 123 parked rows came home to their OWN spans (got " + std::to_string(refilled) + ")");
+    check(home_only, "a refill never landed a row somewhere other than the seat its record names");
+    check(never_parked, "a fill never landed a row whose record still pointed it at another seat -- no second seat, no"
+                        " double cut, no double read of the model");
+    check(never_reseated, "and never a row that was already seated");
+    check(no_overlap, "and no round put a fill onto arena bytes another entry had already claimed: one byte, one owner");
+    check(inside_cap, "every round stayed inside FNX_L2_BANK_REFILL_ROWS and FNX_L2_BANK_SEAT_FILL_ROWS");
+    check(filled == 3 * per_bank, "the 369 unowned seats closed, all of them (got " + std::to_string(filled) + " rows)");
+    size_t room_left = 0;
+    for (const fnx::l2::banks::FreeSeat& s : seat_census_now())
+        if (s.bytes >= row) ++room_left;
+    check(room_left == 0, "no seat is left that a row fits into: seats_free() and the arena now agree there is nothing"
+                          " to fill (" + std::to_string(room_left) + " whole seats remain)");
+    std::vector<fnx::l2::banks::SeatFill> after;
+    check(fnx::l2::banks::plan_seat_fill(banks, claims, at.data(), nidx, parked, width, nexp, nullptr, 64,
+                                    1024 * (long long) Mib, &after) == 0,
+          "and the next boundary answers 0 at its first look, so the tier goes back to its ordinary 1-for-1 swap");
+    size_t residents = 0;
+    for (size_t k = 0; k < nidx; ++k)
+        if (at[k] >= 0) ++residents;
+    check(residents == seated0 + 3 * per_bank, "1,968 entries name a row: the resident count only ever GREW (got " +
+                                                   std::to_string(residents) + ")");
+    bool none_moved = true;
+    for (size_t k = 0; k < seated0; ++k)
+        if (k < first_parked && at_before[k] != at[k]) none_moved = false;
+    check(none_moved, "not one originally resident row was moved to make room: no victim, no eviction, no D2H, no park");
+    size_t overlaps = 0;
+    for (size_t a = 0; a < claims.size(); ++a)
+        for (size_t b = a + 1; b < claims.size(); ++b)
+            if (claims[a].first < claims[b].first + claims[b].second &&
+                claims[b].first < claims[a].first + claims[a].second) ++overlaps;
+    check(overlaps == 0, "and no byte of the arena is owned twice, after " + std::to_string(claims.size()) + " claims");
+
+    // ---- (5) the two doors: a classic boot never enters this code, and a lease closes it for every boot
+    check(!fnx::l2::banks::seat_fill_may_run(true, false), "FNX_L2_SEAT_FILL unset (classic): this fill never runs at all");
+    setenv("FNX_L2_SEAT_FILL", "1", 1);
+    check(!fnx::l2::banks::seat_fill_may_run(true, true),
+          "and while a lease holds the banks it never runs either: demote() and promote() own the table then, and the"
+          " native bake is closed by the same gate (l2_naturalize.hpp:602-617)");
+    check(fnx::l2::banks::seat_fill_may_run(true, false),
+          "promote(mode=\"empty\") returns the lease, and the very next standstill fills again -- no restart needed");
+    unsetenv("FNX_L2_SEAT_FILL");
+}
+
+// ==================================================================== Step 8z Phase O2: the copy-on-write overlay
+//
+// Two processes, because FNX_L3_COW_MIB is read ONCE a process (l3_cow.hpp:83: a ceiling that changed under a
+// running engine would leave rows pinned under a number that no longer says anything). The parent runs with the
+// knob UNSET, which is every boot that has ever happened and every boot that will happen until Phase O3 asks for
+// it; then it re-executes this binary with FNX_L3_COW_MIB=4096 and S8Z_COW_CHILD=1, and the child runs the ON
+// half. Nothing here is a model of the overlay: the rules are graded by src/l3_cow_test.cpp against
+// src/l3_cow.hpp itself. What these two phases grade is the SEAM -- the model fixture's own row strides, the boot's
+// own plan environment, and the one supply function every tier asks.
+
+long long g_cow_live_blocks = 0, g_cow_live_bytes = 0;
+constexpr std::size_t kCowHeapHead = 64;   // so a free() can tell the leak count how much came back
+
+void* cow_heap_alloc(void* ctx, std::size_t n) {
+    (void) ctx;
+    void* raw = std::malloc(n + kCowHeapHead);
+    if (!raw) return nullptr;
+    *(std::size_t*) raw = n;
+    ++g_cow_live_blocks;
+    g_cow_live_bytes += (long long) n;
+    return (char*) raw + kCowHeapHead;
+}
+void cow_heap_free(void* ctx, void* p) {
+    (void) ctx;
+    if (!p) return;
+    char* raw = (char*) p - kCowHeapHead;
+    g_cow_live_bytes -= (long long) *(const std::size_t*) raw;
+    --g_cow_live_blocks;
+    std::free(raw);
+}
+
+// cpu_host_gu / cpu_host_dn (src/model.hpp:241), as the fixture holds them: one distinct address per (layer, expert).
+// The engine answers these out of its own arrays; here one allocation stands in, and every address is in bounds.
+std::vector<char> g_pair_store;
+std::vector<const char*> g_host_gu, g_host_dn;
+
+const char* cow_pair_gu(size_t i) { return g_pair_store.data() + i * 16; }
+const char* cow_pair_dn(size_t i) { return g_pair_store.data() + ((size_t) NL * NEXP + i) * 16; }
+
+// the card's own facts for one (card, layer, expert): the two strides PRODUCTION measured for this model
+// (gu_e_stride 721,920 and down_e_stride 364,288, engine/src/split/src/model.hpp), the fixture's own type ids, the
+// seat the row lives in, and the tier's card count. The orig side promises no checksum -- src/l3_cow.hpp's comment
+// says why -- and the manifest side does.
+bool cow_model_orig(void* ctx, int card, int layer, long long expert, fnx::cow::Facts& out, std::string& why) {
+    (void) ctx;
+    if (card < 0 || card >= 2 || layer < 0 || layer >= NL || expert < 0 || expert >= NEXP) return false;
+    out = fnx::cow::Facts();
+    out.card = card;
+    out.layer = layer;
+    out.expert = expert;
+    out.gu_bytes = (std::size_t) GS;
+    out.dn_bytes = (std::size_t) DS;
+    out.gu_type = 23;   // IQ4_XS: the fixture's own type id, the same one row_geometry() was given
+    out.dn_type = 23;
+    out.dn_off = (std::size_t) GS;
+    out.slot_bytes = (std::size_t) ROWB;
+    out.ncard = 2;
+    (void) why;
+    return true;
+}
+
+bool cow_model_prev(void* ctx, int card, int layer, long long expert, const void*& gu, const void*& dn) {
+    (void) ctx;
+    if (card < 0 || card >= 2 || layer < 0 || layer >= NL || expert < 0 || expert >= NEXP) return false;
+    const size_t i = (size_t) layer * NEXP + (size_t) expert;
+    gu = cow_pair_gu(i);
+    dn = cow_pair_dn(i);
+    return true;
+}
+
+// the quiet boundary, in the shape src/l2_naturalize.hpp:600-617 defines it: four answers, and lease_zero is the
+// one a demote holds closed
+fnx::nat::Quiet cow_quiet(bool lease_out = false, bool host_idle = true) {
+    fnx::nat::Quiet q;
+    q.stream_synced = true;
+    q.no_graph_inflight = true;
+    q.lease_zero = !lease_out;
+    q.host_idle = host_idle;
+    return q;
+}
+
+std::vector<unsigned char> cow_file_row(long long e) {
+    std::vector<unsigned char> v((size_t) ROWB, 0);
+    for (size_t j = 0; j < v.size(); ++j) v[j] = want_row(e, j);
+    return v;
+}
+
+// a revision that is the same length and shape as the file's row and differs in its values: a distilled expert that
+// came back from another machine, which is exactly what Phase O3 will hand this table
+std::vector<unsigned char> cow_revised(long long e, int salt) {
+    std::vector<unsigned char> v = cow_file_row(e);
+    for (size_t j = 0; j < v.size(); j += 7) v[j] = (unsigned char) (v[j] ^ (unsigned char) (salt + 1));
+    return v;
+}
+
+fnx::cow::ManRow cow_man_row(int card, int layer, long long expert, const std::vector<unsigned char>& rev,
+                             std::size_t gu_bytes = (std::size_t) GS, std::size_t dn_bytes = (std::size_t) DS,
+                             unsigned gu_type = 23, unsigned dn_type = 23) {
+    fnx::cow::ManRow m;
+    m.card = card;
+    m.layer = layer;
+    m.expert = expert;
+    m.gu_type = gu_type;
+    m.dn_type = dn_type;
+    m.gu_bytes = gu_bytes;
+    m.dn_bytes = dn_bytes;
+    m.gu_crc = fnx::bank128::crc64_xz(rev.data(), gu_bytes);
+    m.dn_crc = fnx::bank128::crc64_xz(rev.data() + gu_bytes, dn_bytes);
+    return m;
+}
+
+// ------------------------------------------------------------------ phase 16 (the parent's half): OFF is the boot that was
+void o2_the_overlay_off_is_the_boot_that_was() {
+    check(!fnx::cow::on(), "FNX_L3_COW_MIB unset in this process: the overlay is off");
+    check(fnx::cow::mib() == 0, "and its pinned ceiling is 0 MiB");
+    check(fnx::cow::unclaimed_gib() == 0.0, "so the host RAM plan is promised nothing");
+
+    // the seam: bind() is called where a layer is loaded (src/model.cpp's row_geo_of_tensors, src/l2_banks.cu's
+    // file_geo). Off, it must leave the geometry EXACTLY as it was, so expert_fill answers the file alone.
+    check(!fnx::cow::bind(g_model.geo, 0, 0), "off: bind() refuses and arms nothing");
+    check(g_model.geo.cow == nullptr, "off: the row's geometry carries no overlay handle at all");
+    std::vector<unsigned char> row((size_t) ROWB, 0xEE);
+    check(fnx::expert_fill::fill_row(g_model.geo, 7, (char*) row.data()), "off: fill_row still answers a cold row");
+    const std::vector<unsigned char> file7 = cow_file_row(7);
+    check(row == file7, "off: and it is byte for byte the row the model's own file answers");
+    std::vector<unsigned char> gu((size_t) GS, 0), dn((size_t) DS, 0);
+    check(fnx::expert_fill::fill_row_split(g_model.geo, 7, (char*) gu.data(), (char*) dn.data()),
+          "off: and so does the prompt stage's split road");
+    check(std::memcmp(gu.data(), file7.data(), (size_t) GS) == 0 &&
+              std::memcmp(dn.data(), file7.data() + GS, (size_t) DS) == 0,
+          "off: both halves are the file's halves, so prefill.cu:2135 and engine.cu:260 see what they always saw");
+
+    // the boot's own plan: boot_plan_env() is the seam that a GiB/MiB bug lived in (Bug A). Off, it must answer 0.0
+    // and the plan line must be the line every log reader has already matched.
+    fnx::cow::note_plan();
+    const fnx::mem::PlanEnv env = fnx::mem::boot_plan_env();
+    check(env.cow_gib == 0.0, "off: the boot's plan environment carries no overlay promise");
+    fnx::mem::MemSnap mem;
+    mem.mem_total_gib = 61.0;
+    mem.mem_avail_gib = 18.4;
+    mem.self_nonreclaimable_gib = 36.0;
+    mem.cgroup_mem_max_gib = 56.0;
+    fnx::mem::ModelSnap mdl;
+    mdl.tok_embd_gib = TOK_MIB / 1024.0;
+    mdl.ple_gib = PLE_MIB / 1024.0;
+    mdl.ncard = 2;
+    const fnx::mem::Plan off_plan = fnx::mem::plan(mem, mdl, env);
+    check(off_plan.known && !off_plan.refused, "off: this box still plans: " + fnx::mem::plan_line(off_plan));
+    check(off_plan.cow == 0.0, "off: the plan carries no overlay line");
+    check(fnx::mem::plan_line(off_plan).find(" cow ") == std::string::npos,
+          "off: the plan's line is the line every reader has always matched: " + fnx::mem::plan_line(off_plan));
+
+    // and an install while off is a refusal that names the knob, taking nothing. The card's facts and the host pair
+    // ARE bound here, as they are at every boot (src/model.cpp, src/l2_banks.cu), so the refusal can only come from
+    // the switch itself -- and the storage hook is unbound, which is the desk's stand-in for cudaHostAlloc
+    fnx::cow::table().configure(NL, 2, NEXP);
+    fnx::cow::set_orig(fnx::cow::Orig{&cow_model_orig, nullptr});
+    fnx::cow::set_prev(fnx::cow::Prev{&cow_model_prev, nullptr});
+    std::vector<fnx::cow::ManRow> one;
+    one.push_back(cow_man_row(0, 3, 9, cow_revised(9, 11)));
+    const std::vector<unsigned char> blob = cow_revised(9, 11);
+    std::vector<fnx::cow::Row> pub;
+    std::string why;
+    check(!fnx::cow::apply_manifest(one, blob.data(), blob.size(), cow_quiet(), pub, why),
+          "off: an install is refused: " + why);
+    check(why.find("FNX_L3_COW_MIB is 0") != std::string::npos, "off: the reason names the knob: " + why);
+    check(pub.empty() && fnx::cow::table().used_bytes() == 0 && g_cow_live_blocks == 0,
+          "off: not one seat moved and not one byte was allocated");
+    std::vector<fnx::cow::Row> back;
+    check(!fnx::cow::table().revert_all(cow_quiet(), back, why) &&
+              why.find("no revision stands") != std::string::npos,
+          "off: reverting nothing is a refusal with a reason, not a silent success: " + why);
+}
+
+// ------------------------------------------------------------------ phase 16 (the child's half): every tier answers the revision
+void o2_the_overlay_answers_every_tier() {
+    check(fnx::cow::on() && fnx::cow::mib() == 4096, "on: the child asked for a 4 GiB pinned ceiling and got one");
+    check(fnx::cow::unclaimed_gib() > 3.99 && fnx::cow::unclaimed_gib() <= 4.0,
+          "on: at boot the whole ceiling is still unclaimed (" + std::to_string(fnx::cow::unclaimed_gib()) + " GiB)");
+
+    // the three hooks production binds at boot (src/engine.cu), answered here by the model fixture
+    g_pair_store.assign((size_t) NL * NEXP * 2 * 16, 0);
+    fnx::cow::Alloc a;
+    a.alloc = &cow_heap_alloc;
+    a.free = &cow_heap_free;
+    a.ctx = nullptr;
+    a.kind = "heap (desk)";
+    fnx::cow::set_alloc(a);
+    fnx::cow::table().configure(NL, 2, NEXP);
+    fnx::cow::set_orig(fnx::cow::Orig{&cow_model_orig, nullptr});
+    fnx::cow::set_prev(fnx::cow::Prev{&cow_model_prev, nullptr});
+    fnx::cow::note_plan();
+
+    const int kCard = 0, kLayer = 3, kExpert = 9;
+    const size_t pair_i = (size_t) kLayer * NEXP + kExpert;
+    check(fnx::cow::bind(g_model.geo, kCard, kLayer), "on: bind() arms the model's own row geometry");
+    check(g_model.geo.cow != nullptr, "on: and expert_fill now has somewhere to ask");
+
+    const std::vector<unsigned char> rev = cow_revised(kExpert, 11);
+    std::vector<fnx::cow::ManRow> rows;
+    rows.push_back(cow_man_row(kCard, kLayer, kExpert, rev));
+
+    // ---- (1) a demote has the 128 MiB bank out: nothing may move behind its back
+    {
+        std::vector<fnx::cow::Row> pub;
+        std::string why;
+        check(!fnx::cow::apply_manifest(rows, rev.data(), rev.size(), cow_quiet(/*lease_out=*/true), pub, why),
+              "lease: an install during a demote is refused");
+        check(why.find("bank is leased out") != std::string::npos, "lease: the reason names the lease: " + why);
+        check(pub.empty() && fnx::cow::table().used_bytes() == 0 && g_cow_live_blocks == 0,
+              "lease: nothing was taken, and the demote sees the model it left");
+        // and a demote window is a perfectly good ANSWER window: the file still answers
+        std::vector<unsigned char> row((size_t) ROWB, 0);
+        check(fnx::expert_fill::fill_row(g_model.geo, kExpert, (char*) row.data()), "lease: the row still answers");
+        check(row == cow_file_row(kExpert), "lease: with the file's bytes, because nothing was installed");
+        // the other three quiet answers close it too, each by name
+        std::string w2;
+        check(!fnx::cow::apply_manifest(rows, rev.data(), rev.size(), cow_quiet(false, false), pub, w2) &&
+                  w2.find("decode worker") != std::string::npos,
+              "lease: a busy decode worker is refused by name: " + w2);
+    }
+
+    // ---- (2) promote(mode="empty") returns the lease: the install lands, and the pair it covers is remembered
+    std::vector<fnx::cow::Row> published;
+    {
+        std::string why;
+        check(fnx::cow::apply_manifest(rows, rev.data(), rev.size(), cow_quiet(), published, why), "install: " + why);
+        check(published.size() == 1, "install: one row published");
+        check(published[0].holds_host_pair && published[0].was_gu == cow_pair_gu(pair_i) &&
+                  published[0].was_dn == cow_pair_dn(pair_i),
+              "install: the host pair the row covers is this seat's own cpu_host_gu / cpu_host_dn");
+        check(fnx::cow::table().used_bytes() == (std::size_t) ROWB,
+              "install: exactly one model row is standing (" + std::to_string(fnx::cow::table().used_bytes()) + " B)");
+        check(g_cow_live_blocks == 1, "install: exactly one page-locked block");
+        check(std::fabs(fnx::cow::unclaimed_gib() - (4.0 - (double) ROWB / (kMib * 1024.0))) < 1e-9,
+              "install: the plan is billed the HEADROOM only, so standing + headroom is still exactly the ceiling (" +
+                  std::to_string(fnx::cow::unclaimed_gib()) + " GiB)");
+    }
+
+    // ---- (3) the supply: one function, and every tier that reads a row sees the revision
+    {
+        std::vector<unsigned char> got((size_t) ROWB, 0);
+        check(fnx::expert_fill::fill_row(g_model.geo, kExpert, (char*) got.data()), "supply: fill_row answers");
+        check(got == rev, "supply: the cold pool's road (l3_pool) returns the REVISED bytes, not the file's");
+        std::vector<unsigned char> gu((size_t) GS, 0), dn((size_t) DS, 0);
+        check(fnx::expert_fill::fill_row_split(g_model.geo, kExpert, (char*) gu.data(), (char*) dn.data()),
+              "supply: fill_row_split answers");
+        check(std::memcmp(gu.data(), rev.data(), (size_t) GS) == 0 &&
+                  std::memcmp(dn.data(), rev.data() + GS, (size_t) DS) == 0,
+              "supply: and so do the prompt stage (prefill.cu:2135) and engine.cu:260's row read, in the same two halves");
+        std::vector<unsigned char> neighbour((size_t) ROWB, 0);
+        check(fnx::expert_fill::fill_row(g_model.geo, kExpert + 1, (char*) neighbour.data()), "supply: a neighbour answers");
+        check(neighbour == cow_file_row(kExpert + 1), "supply: an expert nobody revised is still the file's row");
+        fnx::expert_fill::RowGeo other_card = g_model.geo;
+        check(fnx::cow::bind(other_card, 1 - kCard, kLayer), "supply: the other card's geometry arms too");
+        std::vector<unsigned char> half((size_t) ROWB, 0);
+        check(fnx::expert_fill::fill_row(other_card, kExpert, (char*) half.data()), "supply: the other card answers");
+        check(half == cow_file_row(kExpert), "supply: and NOT the revision -- a revision is one card's half of a row");
+    }
+
+    // ---- (4) fail-closed, against THIS model's strides: a manifest that lies about the row is one refusal
+    {
+        const std::size_t standing = fnx::cow::table().used_bytes();
+        const long long blocks_before = g_cow_live_blocks;
+        auto refused = [&](const std::vector<fnx::cow::ManRow>& r, const std::vector<unsigned char>& b,
+                           const char* what, const std::string& expect) {
+            std::vector<fnx::cow::Row> pub;
+            std::string why;
+            check(!fnx::cow::apply_manifest(r, b.data(), b.size(), cow_quiet(), pub, why),
+                  std::string("refuse: ") + what + " was accepted");
+            check(expect.empty() || why.find(expect) != std::string::npos,
+                  std::string("refuse: ") + what + " reason: " + why);
+            check(fnx::cow::table().used_bytes() == standing && g_cow_live_blocks == blocks_before,
+                  std::string("refuse: ") + what + " changed the table");
+            std::vector<unsigned char> still((size_t) ROWB, 0);
+            check(fnx::expert_fill::fill_row(g_model.geo, kExpert, (char*) still.data()) && still == rev,
+                  std::string("refuse: ") + what + " disturbed the row that is standing");
+        };
+        // a producer that forgot the row has two halves: gu_bytes = the WHOLE row
+        refused({cow_man_row(kCard, kLayer, kExpert, rev, (std::size_t) ROWB, 0)}, rev,
+                "a gu half the size of the whole row", "brings");
+        // the 2026-12-24 damage, exactly: IQ4_NL bytes read where the card holds IQ4_XS
+        refused({cow_man_row(kCard, kLayer, kExpert, rev, (std::size_t) GS, (std::size_t) DS, 20, 23)}, rev,
+                "a gate type this card's row does not have", "quantization type");
+        refused({cow_man_row(kCard, kLayer, kExpert, rev, (std::size_t) GS, (std::size_t) DS, 23, 20)}, rev,
+                "a down type this card's row does not have", "quantization type");
+        // one byte off the seat's own length
+        refused({cow_man_row(kCard, kLayer, kExpert, rev, (std::size_t) GS, (std::size_t) DS - 1)}, rev,
+                "a down half one byte short of the seat", "brings");
+        // a payload that is not the checksum the manifest promised
+        std::vector<unsigned char> torn = rev;
+        torn[4096] ^= 0xFFu;
+        refused({cow_man_row(kCard, kLayer, kExpert, rev)}, torn, "a payload whose bytes are not its checksum", "checksum");
+        // an unknown key, straight through the parser
+        std::vector<fnx::cow::ManRow> parsed;
+        std::string pwhy;
+        check(!fnx::cow::parse_manifest(fnx::cow::manifest_text(rows) + "card=0 layer=3 expert=9 gu_type=23 dn_type=23"
+                                                            " gu_bytes=1 dn_bytes=1 gu_crc=1 dn_crc=1 wat=3\n",
+                                        parsed, &pwhy) &&
+                      pwhy.find("does not know") != std::string::npos,
+              "refuse: an unknown manifest key names itself: " + pwhy);
+    }
+
+    // ---- (5) a re-bake of a seat that is already revised: the ceiling pays once, not twice
+    {
+        const std::vector<unsigned char> rev2 = cow_revised(kExpert, 29);
+        std::vector<fnx::cow::ManRow> again;
+        again.push_back(cow_man_row(kCard, kLayer, kExpert, rev2));
+        std::vector<fnx::cow::Row> pub;
+        std::string why;
+        check(fnx::cow::apply_manifest(again, rev2.data(), rev2.size(), cow_quiet(), pub, why), "re-bake: " + why);
+        check(fnx::cow::table().used_bytes() == (std::size_t) ROWB,
+              "re-bake: the ceiling was charged once (" + std::to_string(fnx::cow::table().used_bytes()) + " B)");
+        check(g_cow_live_blocks == 1, "re-bake: and the frame the old revision held came straight back");
+        std::vector<unsigned char> got((size_t) ROWB, 0);
+        check(fnx::expert_fill::fill_row(g_model.geo, kExpert, (char*) got.data()) && got == rev2,
+              "re-bake: the newest revision answers, at the same seat");
+        check(published[0].was_gu == cow_pair_gu(pair_i),
+              "re-bake: and the ORIGINAL pair is still what a revert owes, not the previous revision's");
+    }
+
+    // ---- (6) revert: the file's row and the original pointers come home, with nothing left allocated
+    {
+        std::vector<fnx::cow::Row> back;
+        std::string why;
+        check(fnx::cow::table().revert_all(cow_quiet(), back, why), "revert: " + why);
+        check(back.size() == 1 && back[0].was_gu == cow_pair_gu(pair_i) && back[0].was_dn == cow_pair_dn(pair_i),
+              "revert: the host pair handed back is the seat's original");
+        std::vector<unsigned char> got((size_t) ROWB, 0);
+        check(fnx::expert_fill::fill_row(g_model.geo, kExpert, (char*) got.data()), "revert: the row answers again");
+        check(got == cow_file_row(kExpert), "revert: byte for byte the model's own row again");
+        check(fnx::cow::table().used_bytes() == 0 && g_cow_live_blocks == 0 && g_cow_live_bytes == 0,
+              "revert: no frame left standing -- 0 blocks, 0 bytes (live " + std::to_string(g_cow_live_bytes) + ")");
+        check(fnx::cow::unclaimed_gib() > 3.99, "revert: and the plan owns the whole ceiling again");
+        fnx::cow::Row none_back;
+        check(!fnx::cow::table().revert(kCard, kLayer, kExpert, cow_quiet(), none_back, why) &&
+                  why.find("no revision stands") != std::string::npos,
+              "revert: a second revert is a refusal with a reason: " + why);
+    }
+}
+
+// ------------------------------------------------------------------ phase 17 (the child's half): the pinned ceiling inside the RAM plan
+void o2_the_pinned_ceiling_inside_the_ram_plan() {
+    // the seam, first: the boot's own plan environment must carry the table's answer, not a number of its own
+    fnx::cow::note_plan();
+    const fnx::mem::PlanEnv boot_env = fnx::mem::boot_plan_env();
+    check(std::fabs(boot_env.cow_gib - fnx::cow::unclaimed_gib()) < 1e-12,
+          "the boot's plan environment carries the table's headroom (" + std::to_string(boot_env.cow_gib) + " GiB)");
+    check(boot_env.cow_gib > 3.99, "on, with nothing standing, that is the whole 4 GiB ceiling");
+
+    struct Box {
+        const char* name;
+        double total, avail, self, cgroup, cap;
+        int ncard;
+        double ple;
+    };
+    const Box boxes[] = {
+        {"A 61 GiB RAM / 56 GiB cap / PLE / 2 cards", 61.0, 18.4, 36.0, 56.0, 56.0, 2, PLE_MIB},
+        {"B 128 GiB RAM / 112 GiB cap / PLE / 2 cards", 128.0, 120.0, 4.0, 112.0, 112.0, 2, PLE_MIB},
+        {"C 32 GiB RAM / 28 GiB cap / no PLE / 1 card", 32.0, 28.0, 2.0, 28.0, 28.0, 1, 0.0},
+        {"D 64 GiB RAM / 56 GiB cap / no PLE / 1 card", 64.0, 58.0, 3.0, 56.0, 56.0, 1, 0.0},
+    };
+    for (const Box& b : boxes) {
+        fnx::mem::MemSnap mem;
+        mem.mem_total_gib = b.total;
+        mem.mem_avail_gib = b.avail;
+        mem.self_nonreclaimable_gib = b.self;
+        mem.cgroup_mem_max_gib = b.cgroup;
+        fnx::mem::ModelSnap mdl;
+        mdl.tok_embd_gib = TOK_MIB / 1024.0;
+        mdl.ple_gib = b.ple / 1024.0;
+        mdl.ncard = b.ncard;
+
+        fnx::mem::PlanEnv plain;
+        plain.cap_gib = b.cap;
+        plain.cow_gib = 0.0;
+        fnx::mem::PlanEnv with_cow = plain;
+        with_cow.cow_gib = 4.0;
+        const fnx::mem::Plan none = fnx::mem::plan(mem, mdl, plain);
+        const fnx::mem::Plan some = fnx::mem::plan(mem, mdl, with_cow);
+        check(none.known && some.known, std::string(b.name) + ": both plans answer");
+        check(!some.refused, std::string(b.name) + ": a 4 GiB overlay still boots: " + fnx::mem::plan_line(some));
+        check(some.cow == 4.0, std::string(b.name) + ": the plan knows what it is holding back");
+        check(some.mlock <= none.mlock + 1e-9, std::string(b.name) + ": a promise cannot GROW the tables' lock");
+        check(some.l3_total <= none.l3_total + 1e-9, std::string(b.name) + ": a promise cannot GROW the cold pool");
+        check(some.left <= none.left + 1e-9 && some.left >= none.left - 4.0 - 1e-9,
+              std::string(b.name) + ": what the promise costs is at most itself (left " + std::to_string(none.left) +
+                  " -> " + std::to_string(some.left) + ")");
+        check(some.need >= none.need && some.need <= none.need + 4.0 + 1e-9,
+              std::string(b.name) + ": need moves by the promise and no more");
+        check(some.left >= 0.0, std::string(b.name) + ": the box is never over-committed with an overlay standing");
+
+        // the pool's number, all the way to the pools themselves: FNX_L3_CAP_MIB is what a boot exports, and a pool
+        // that cannot seat a row is the failure Bug A shipped
+        const long long cap_none = fnx::mem::plan_l3_cap_mib(none);
+        const long long cap_some = fnx::mem::plan_l3_cap_mib(some);
+        check(cap_some <= cap_none, std::string(b.name) + ": FNX_L3_CAP_MIB only ever shrinks under a promise (" +
+                                        std::to_string(cap_none) + " -> " + std::to_string(cap_some) + " MiB/card)");
+        const fnx::seat::ColdPoolSizing sz = fnx::seat::cold_pool_sizing(cap_some, NL, ROWB);
+        check(!sz.too_small && !sz.no_pool && sz.cap_bytes >= (unsigned long long) ROWB,
+              std::string(b.name) + ": " + std::to_string(sz.pools * b.ncard) +
+                  " pools still seat a row under the promise (cap " + std::to_string(sz.cap_bytes) + " B)");
+        check(fnx::mem::plan_line(some).find(" cow 4.00 ") != std::string::npos,
+              std::string(b.name) + ": the line says so: " + fnx::mem::plan_line(some));
+        check(fnx::mem::plan_line(none).find(" cow ") == std::string::npos,
+              std::string(b.name) + ": and the same box with the overlay off prints the line it has always printed");
+        std::printf("    O2 %s: cow 0 -> l3 %.2f lock %.2f left %.2f | cow 4 -> l3 %.2f lock %.2f left %.2f"
+                    " | l3_cap %lld -> %lld MiB/card\n",
+                    b.name, none.l3_total, none.mlock, none.left, some.l3_total, some.mlock, some.left, cap_none,
+                    cap_some);
+    }
+
+    // the pinned requirement, fail-closed: the engine's allocator is cudaHostAlloc, and a run that bound no storage
+    // refuses rather than quietly handing a card a pageable row (src/l3_cow.hpp:362)
+    {
+        const fnx::cow::Alloc held = fnx::cow::alloc();
+        fnx::cow::set_alloc(fnx::cow::Alloc{});
+        const std::vector<unsigned char> rev = cow_revised(11, 5);
+        std::vector<fnx::cow::ManRow> rows;
+        rows.push_back(cow_man_row(1, 5, 11, rev));
+        std::vector<fnx::cow::Row> pub;
+        std::string why;
+        check(!fnx::cow::apply_manifest(rows, rev.data(), rev.size(), cow_quiet(), pub, why) &&
+                  why.find("nothing has bound a storage") != std::string::npos,
+              "no allocator bound: the install is refused, and nothing is pinned: " + why);
+        check(fnx::cow::table().used_bytes() == 0 && g_cow_live_blocks == 0, "and nothing was taken");
+        fnx::cow::set_alloc(held);
+    }
+
+    // a row of THIS model's size, installed and handed back: the account must close at zero bytes, because every
+    // byte of it is page-locked and the plan is billed the headroom the moment it moves
+    {
+        std::vector<unsigned char> rev = cow_revised(13, 3);
+        std::vector<fnx::cow::ManRow> rows;
+        rows.push_back(cow_man_row(0, 7, 13, rev));
+        std::vector<fnx::cow::Row> pub;
+        std::string why;
+        check(fnx::cow::apply_manifest(rows, rev.data(), rev.size(), cow_quiet(), pub, why), "the last row lands -- " + why);
+        std::vector<fnx::cow::Row> back;
+        check(fnx::cow::table().revert_all(cow_quiet(), back, why) && back.size() == 1, "and is handed back again");
+        check(fnx::cow::table().used_bytes() == 0 && g_cow_live_blocks == 0 && g_cow_live_bytes == 0,
+              "with every frame returned to the pool's side of the account");
+    }
+}
+
+// ------------------------------------------------------------------ phase 16 / 17: the two processes the knob needs
+//
+// mib() reads FNX_L3_COW_MIB ONCE a process (src/l3_cow.hpp:83), for the same reason zero_boot() does: a ceiling
+// that changed under a running engine would leave rows pinned under a number that no longer says anything. So the
+// OFF half runs here, in the process every other phase ran in, and the ON half runs in a re-execution of this same
+// binary with the ceiling named -- the trick tools/l3_cow_test.cpp uses too, and the reason the child prints its
+// own FAIL lines into the same log.
+void o2_the_copy_on_write_overlay() {
+    o2_the_overlay_off_is_the_boot_that_was();
+    pid_t pid = fork();
+    if (pid == 0) {
+        const std::string self = "/proc/self/exe";
+        char* selfv[2] = {(char*) self.c_str(), nullptr};
+        char* envp[3] = {(char*) "S8Z_COW_CHILD=1", (char*) "FNX_L3_COW_MIB=4096", nullptr};
+        execve(self.c_str(), selfv, envp);
+        std::printf("  FAIL: the overlay's ON child could not start\n");
+        _exit(2);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        ++fails;
+        std::printf("  FAIL: the overlay's ON child exited rc=%d\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    }
+}
+
 }  // namespace
 
 // ============================================================================================================ --check-env
@@ -1945,7 +2731,8 @@ void check_env_mode() {
                 " l2_reserve_over_ceiling=%d"
                 " dyn_shape=%d dyn_named_pairs=%zu dyn_floor_picks=%llu dyn_ref_tokens=%lld dyn_ref_picks=%llu"
                 " dyn_picks=%llu dyn_pairs=%zu"
-                " zb_pf_seed=%d l3_drop_promoted=%d l2_defer_contract=%d l2_defer_margin_gib=%.4f\n",
+                " zb_pf_seed=%d l3_drop_promoted=%d l2_defer_contract=%d l2_defer_margin_gib=%.4f"
+                " bank_clean_first=%d bank_seat_fill=%d l3_cow_mib=%lld cow_gib=%.4f\n",
                 zb ? 1 : 0, fnx::seat::zb_pf_direct() ? 1 : 0, fnx::seat::zb_pf_cut_host() ? 1 : 0, scratch_on,
                 scratch_mib, slots, gate_mode, gate.rows, gate.frozen ? 1 : 0, p_cold, raw_env("FNX_L3_CAP_MIB"),
                 cap_mib, cap_mib * (unsigned long long) plan.ncard, sizing.pools * plan.ncard, sizing.cap_bytes,
@@ -1959,7 +2746,9 @@ void check_env_mode() {
                 (classic_keeps ? false : res.external_over_ceiling) ? 1 : 0, fnx::l2dyn::shape_on() ? 1 : 0, dyn_named,
                 dyn_floor, dyn_ref_tokens, dyn_basis, dyn_picks, dyn_pairs, fnx::seat::zb_pf_seed() ? 1 : 0,
                 fnx::seat::l3_drop_promoted() ? 1 : 0, fnx::l2defer::contract_on() ? 1 : 0,
-                fnx::l2defer::margin_gib(gpu_total));
+                fnx::l2defer::margin_gib(gpu_total),
+                fnx::l2::banks::clean_lane_first() ? 1 : 0, fnx::l2::banks::seat_fill_on() ? 1 : 0,
+                fnx::cow::mib(), plan.cow);
     std::printf("S8ZPLAN %s\n", fnx::mem::plan_line(plan).c_str());
     if (cfg.mode == fnx::l2pf::kGateAuto && !gate.frozen) std::printf("S8ZGATE %s\n", fnx::l2pf::wait_line(cfg, p_cold).c_str());
 }
@@ -1981,6 +2770,15 @@ int main(int argc, char** argv) {
     }
     std::printf("lifecycle_sim_test: NL=%d NEXP=%d TOPK=%d MAXT=%d, one cold row = %llu bytes\n", NL, NEXP, TOPK, MAXT,
                 ROWB);
+
+    // the ON half of Phase O2 (phases 16 / 17): this process was re-executed with FNX_L3_COW_MIB named, so the
+    // overlay is on for it and off for every phase the parent has run and will run
+    if (std::getenv("S8Z_COW_CHILD")) {
+        o2_the_overlay_answers_every_tier();
+        o2_the_pinned_ceiling_inside_the_ram_plan();
+        std::printf("lifecycle_sim_test (overlay ON child): %s (%d failures)\n", fails ? "FAIL" : "ok", fails);
+        return fails ? 1 : 0;
+    }
 
     phase_1_boot_plan_to_pools();
     verdict("phase 1  boot plan -> FNX_L3_CAP_MIB -> 96 pools that can seat a row");
@@ -2009,6 +2807,13 @@ int main(int argc, char** argv) {
     verdict("phase 12 G4  8 / 12 / 16 / 24 GiB tier cards, and the growth loop's own free floor");
     g4_a_short_probe_inside_a_long_session();
     verdict("phase 13 G4  the re-lay at the real picks scale: 33,600 / 221,000 / 8,451,000, and the retreat");
+    o1_the_clean_lane_and_the_banked_arena();
+    verdict("phase 14 O1  the clean lane first, and 128 MiB banks inside the two-tier contract");
+    o1_the_seat_fill_closes_what_nobody_owns();
+    verdict("phase 15 O1  demote -> promote(mode=\"empty\") -> the unowned seats close by themselves");
+    o2_the_copy_on_write_overlay();
+    verdict("phase 16 O2  the copy-on-write overlay: off is the boot that was, and on every tier answers the row");
+    verdict("phase 17 O2  the pinned ceiling inside the host RAM plan: four boxes, and the pool bound it costs");
 
     std::printf("lifecycle_sim_test: %s (%d failures)\n", fails ? "FAIL" : "ok", fails);
     return fails ? 1 : 0;

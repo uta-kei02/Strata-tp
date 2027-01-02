@@ -14,6 +14,8 @@
 #include "load_trace.hpp"
 #include "zero_boot.hpp"
 #include "l2_naturalize.hpp"   // the graduation's ledger: which organ takes which seat, and what "quiet" has to mean
+#include "l3_cow.hpp"        // Step 8z Phase O2: FNX_L3_COW_MIB, and the quiet boundary a revised row lands on
+#include "l2_banks.hpp"      // ... and the arena seat a revised row already occupies (fnx::l2::banks::seat_ptr)
 #include "delta_decode.hpp"   // Step 2b: the three tags that add themselves onto a base, one row at a time
 #include "delta_fold.hpp"   // Step 3a: which of those rows a prompt pass may answer in two pieces instead of one
 #include "l2_evac_book.hpp"   // FNX_PF_DELTA_SWAP: which rows a difference could bring in place of the whole row
@@ -401,6 +403,14 @@ inline bool l4_route_ok(long long global_row, unsigned char route, std::string& 
     // open a platter, so the answer for a seat or a decode miss is asked without it.
     return L.route_ok(global_row, route, false, err);
 }
+
+// Step 8z Phase O2: the two questions the copy-on-write table asks a running engine -- what a card's own routed
+// expert row IS, and what each seat's host pair pointed at. Declared here because the ctor binds them a thousand lines
+// earlier than the definitions next to Engine::l3_cow(), which is where the model they read is in scope.
+namespace {
+bool cow_card_facts(void* ctx, int card, int layer, long long expert, fnx::cow::Facts& out, std::string& why);
+bool cow_host_pair(void* ctx, int card, int layer, long long expert, const void*& gu, const void*& dn);
+}  // namespace
 
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_ctx, (int) env_int("FNX_MAX_CTX", 32768))) {
     max_ctx = max_ctx_;
@@ -1450,6 +1460,39 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
     const double t_q2 = fnx::load_ms();
     l2::q2::arm(m_);
     fnx::load_phase("engine: l2::q2::arm (the 2Q re-lay's stream, frames and scratch)", t_q2);
+    // Step 8z Phase O2 (docs/step8z_generalized_tier_autotuning.md sec.10): the L3 copy-on-write table. OFF by
+    // default -- FNX_L3_COW_MIB unset or 0 allocates nothing, binds nothing and this branch says one word. ON, the
+    // table's storage is page-locked through the same cudaHostAlloc the loader takes (cpu_host_gu / cpu_host_dn is
+    // what a card DMAs an L1 promotion out of, src/moe.cuh:110-113, and a pageable block would put that promotion
+    // behind a copy), the seats are laid out for THIS model, and the two hooks that describe a row -- the card's own
+    // facts, and the pair each seat used to point at -- are bound to the model this engine is serving.
+    const double t_cow = fnx::load_ms();
+    if (fnx::cow::on()) {
+        static fnx::cow::Alloc cow_alloc;   // the hook outlives every row: the table holds the pointers, not this frame
+        cow_alloc.alloc = [](void* ctx, std::size_t n) -> void* {
+            (void) ctx;
+            void* p = nullptr;
+            return cudaHostAlloc(&p, n, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess ? p : nullptr;
+        };
+        cow_alloc.free = [](void* ctx, void* p) { (void) ctx; if (p) cudaFreeHost(p); };
+        cow_alloc.ctx = nullptr;
+        cow_alloc.kind = "page-locked (cudaHostAlloc)";
+        fnx::cow::set_alloc(cow_alloc);
+        fnx::cow::table().configure(NL, NCARD, NEXP);
+        fnx::cow::Orig of;
+        of.of = &cow_card_facts;
+        of.ctx = &m_;
+        fnx::cow::set_orig(of);
+        fnx::cow::Prev pv;
+        pv.get = &cow_host_pair;
+        pv.ctx = &m_;
+        fnx::cow::set_prev(pv);
+        std::fprintf(stderr, "fnx: l3 cow: armed -- FNX_L3_COW_MIB=%lld MiB of %s, %d cards x %d layers x %lld experts, "
+                             "%.2f GiB still unclaimed\n",
+                     (long long) fnx::cow::mib(), cow_alloc.kind, NCARD, NL, (long long) NEXP,
+                     fnx::cow::unclaimed_gib());
+        fnx::load_phase("engine: l3 cow (the overlay's hooks, and no byte pinned yet)", t_cow);
+    }
     fnx::load_phase("engine: ctor total", t_eng);
     fnx::load_dump("engine: counters, at the end of the engine load");
 }
@@ -2627,6 +2670,345 @@ int nat_fold_src_note(NatState& st, const Model& m, const std::string* ledger = 
     return noted;
 }
 }  // namespace
+
+// ------------------------------------------------------------------ Step 8z Phase O2 (docs/step8z_generalized_tier_autotuning.md
+// sec. 10): the L3 copy-on-write door.
+//
+// What a revision is, and what it is not. One (card, layer, expert)'s bytes, replaced by somebody else's -- a
+// distilled expert, a rebaked one, a visual fork's -- while the model's own GGUF and its .bank128 stay byte for byte
+// what they were. Every tier that reads a row (the cold pool, the tier's arena, the prompt stage, the CPU MoE) asks
+// expert_fill::fill_row() for it, and fill_row() asks the overlay first, so the answer is ONE truth rather than four
+// places remembering to look. What a revision is not is a new seat: the geometry, the strides, the quantization type
+// and the seat's layout are the card's, checked when the row was registered (src/l3_cow.hpp's agree()) and never
+// re-derived from what a manifest claimed about a model it had never met.
+//
+// Why the two pointer tables move too. A revision only the file readers can see is half a revision:
+// cpu_host_gu / cpu_host_dn (src/model.hpp:241-242) is the pair an expert is PROMOTED to the first tier out of --
+// moe.cuh:112 reads ec.host_gu / ec.host_dn and k_cache_copy DMAs from the address they hold -- and a seat that is
+// already seated holds a COPY of the old bytes. So an install moves the pair, publishes the one pointer into each of
+// the card's two tables, and rewrites every seat that already holds a copy: a first-tier pool slot, and the tier's
+// arena row (fnx::l2::banks::seat_ptr, taken with the lease's own try_lock, so the lease -> table order at
+// l2_offload.cu:2229 can never invert). A revert hands back exactly what the row remembered -- including a null
+// original, which is what a zero boot answers, and which owes the seat back the model's own file.
+//
+// Why the boundary is naturalize's. The same four conditions the tier's own seat moves require (cards synced, no
+// graph in flight, no bank lease held, host workers idle), made the same way in the same place: this thread is the
+// one that decodes, so a command read here lands between windows and never inside one.
+namespace {
+
+// What this card's own routed expert row IS -- the ORIGINAL side of every comparison src/l3_cow.hpp makes, read out
+// of the tensors and the strides the card was sized from. Bound once, at the end of the ctor; an install with nobody
+// bound is refused rather than trusted, which is the rule that keeps the 2026-12-24 damage (an IQ4_XS row read as
+// IQ4_NL, src/engine.cu:3590) from happening again on a manifest written on somebody else's machine.
+bool cow_card_facts(void* ctx, int card, int layer, long long expert, fnx::cow::Facts& out, std::string& why) {
+    Model* m = (Model*) ctx;
+    auto no = [&](const char* msg) { why = msg; return false; };
+    if (!m) return no("the engine was asked about a model it does not hold");
+    if (card < 0 || card >= NCARD || (size_t) card >= m->cards.size()) return no("this tier has no such card");
+    if (layer < 0 || layer >= NL) return no("this model has no such layer");
+    if (expert < 0 || expert >= NEXP) return no("this model has no such routed expert");
+    const CardW& cw = m->cards[(size_t) card];
+    if (layer >= (int) cw.L.size()) return no("this card has not loaded that layer");
+    const int p = cw.ec.pool_of[layer];
+    if (p < 0 || p >= EC_POOLS) return no("that layer has no expert pool to size a seat from");
+    const size_t gs = cw.L[(size_t) layer].gu_e_stride, ds = cw.L[(size_t) layer].down_e_stride;
+    if (!gs || !ds) return no("this layer carries no routed experts to revise");
+    const std::string base = "blk." + std::to_string(layer) + ".";
+    const Tensor* tg = m->g.find(base + "ffn_gate_exps.weight");
+    const Tensor* td = m->g.find(base + "ffn_down_exps.weight");
+    if (!tg || !td) return no("the model's expert tensors are not in the file table");
+    out = fnx::cow::Facts{};
+    out.card = card;
+    out.layer = layer;
+    out.expert = expert;
+    out.ncard = NCARD;
+    out.gu_bytes = gs;
+    out.dn_bytes = ds;
+    out.dn_off = cw.ec.dn_off[p];
+    out.slot_bytes = cw.ec.slot_bytes[p];
+    out.gu_type = (std::uint32_t) tg->type;
+    out.dn_type = (std::uint32_t) td->type;
+    return true;
+}
+
+// The pair this seat used to point at. Asked once, when a row first lands on a seat; the revert of that seat -- or of
+// any later revision of it, which inherits the answer -- hands it back. "No pair yet" is an ANSWER, and it is the
+// honest one for a zero boot, where no page-locked original was ever made for the expert to be promoted from.
+bool cow_host_pair(void* ctx, int card, int layer, long long expert, const void*& gu, const void*& dn) {
+    gu = nullptr;
+    dn = nullptr;
+    Model* m = (Model*) ctx;
+    if (!m || card < 0 || (size_t) card >= m->cards.size()) return false;
+    if (layer < 0 || layer >= NL || expert < 0 || expert >= NEXP) return false;
+    const CardW& cw = m->cards[(size_t) card];
+    const size_t i = (size_t) layer * (size_t) NEXP + (size_t) expert;
+    if (i >= cw.ec_host_gu.size() || i >= cw.ec_host_dn.size()) return false;
+    gu = cw.ec_host_gu[i];
+    dn = cw.ec_host_dn[i];
+    return true;
+}
+
+// One seat's bytes asked from the model itself, into a page-locked bounce the caller owns. This is what a revert
+// needs when the pair it is restoring was null: the seat must go back to the file's row, because the overlay's block
+// it was filled from is already gone. fill_row() answers -- and after a revert the overlay no longer answers this
+// seat, so the bytes are the model's own, exactly as they were before anybody revised them.
+bool cow_row_from_file(Model& m, int card, int layer, long long expert, char*& bounce, size_t& gs, size_t& ds,
+                       std::string& why) {
+    bounce = nullptr;
+    gs = ds = 0;
+    if (card < 0 || (size_t) card >= m.cards.size()) return false;
+    const CardW& cw = m.cards[(size_t) card];
+    if (layer < 0 || layer >= (int) cw.cold_pool.size()) return false;
+    const ColdPool* cp = cw.cold_pool[(size_t) layer].get();
+    if (!cp || !cp->geo.ok || !cp->geo.gs || !cp->geo.ds) {
+        why = "no cold pool can describe this layer's row, so its original cannot be re-read here";
+        return false;
+    }
+    gs = cp->geo.gs;
+    ds = cp->geo.ds;
+    if (cudaHostAlloc((void**) &bounce, gs + ds, cudaHostAllocPortable) != cudaSuccess) {
+        bounce = nullptr;
+        why = "no page-locked bounce to carry an original row back in";
+        return false;
+    }
+    if (!fnx::expert_fill::fill_row(cp->geo, expert, bounce)) {
+        cudaFreeHost(bounce);
+        bounce = nullptr;
+        why = "the model's own file cannot answer this row";
+        return false;
+    }
+    return true;
+}
+
+// The storage word, in the shape a control line can carry. A value is one word: terminal/serve/server.py's _l2_parse
+// cuts the line on spaces, and a value that held one would arrive as three empty keys. The log line above keeps the
+// human spelling ("4096 MiB of page-locked (cudaHostAlloc)") and this answers the same fact for a front end:
+// page_locked, heap, or none_bound before an allocator was bound. Somebody else's allocator says so with its own
+// word, punctuation replaced -- a new storage never comes back as nothing.
+std::string cow_storage_word(const std::string& kind) {
+    if (kind.empty()) return "none_bound";
+    if (kind.find("page-locked") != std::string::npos) return "page_locked";
+    if (kind.find("heap") != std::string::npos) return "heap";
+    std::string word = kind;
+    for (char& ch : word)
+        if (ch == ' ' || ch == '(' || ch == ')') ch = '_';
+    return word;
+}
+
+// Move the pair every row of `rows` covers, and rewrite every seat that already holds a copy of its bytes. Card by
+// card, because the seat mirrors are one read per card and not one per row. `to_revised` picks the direction: an
+// install points the pair at the overlay's page-locked block, a revert hands back what the row remembers.
+//
+// Every write into card memory goes through cudaMemcpy: the tier's arena is device-only access
+// (l2_banks.cu:167-190) and a host memcpy into it faults, and the first tier's pool slots are the card's memory too.
+// The caller stands on a synced boundary, so these copies are ordered against the next window's graph by
+// construction -- which is also why no seat of this run can be reading a row while it is being rewritten.
+struct CowMoved {
+    long long pairs = 0;   // host pairs that moved
+    long long seats = 0;   // first-tier slots rewritten
+    long long arena = 0;   // tier arena rows rewritten
+    std::string note;      // the first thing that could not be done, said rather than hidden
+};
+
+CowMoved cow_move_pairs(Model& m, const std::vector<fnx::cow::Row>& rows, bool to_revised) {
+    CowMoved moved;
+    for (int card = 0; card < NCARD; ++card) {
+        std::vector<size_t> here;
+        for (size_t k = 0; k < rows.size(); ++k)
+            if (rows[k].f.card == card) here.push_back(k);
+        if (here.empty()) continue;
+        CardW& cw = m.cards[(size_t) card];
+        const ExpertCache& ec = cw.ec;
+        ck(cudaSetDevice(cw.dev), "l3 cow: set device");
+        // The seats' mirrors, read AFTER the boundary's sync: mid-window they would say whatever the last plan said
+        // rather than what the card has now -- the same reason naturalize_seats() mirrors them here and not earlier.
+        std::vector<int> slot((size_t) NL * NEXP, -1);
+        std::vector<const char*> epg((size_t) NL * NEXP, nullptr), epd(epg.size());
+        if (ec.slot_of)
+            ck(cudaMemcpy(slot.data(), ec.slot_of, slot.size() * sizeof(int), cudaMemcpyDeviceToHost), "l3 cow: read slots");
+        if (ec.ep_gu)
+            ck(cudaMemcpy(epg.data(), ec.ep_gu, epg.size() * sizeof(char*), cudaMemcpyDeviceToHost), "l3 cow: read seat tables");
+        if (ec.ep_dn)
+            ck(cudaMemcpy(epd.data(), ec.ep_dn, epd.size() * sizeof(char*), cudaMemcpyDeviceToHost), "l3 cow: read seat tables");
+        for (size_t k : here) {
+            const fnx::cow::Row& r = rows[k];
+            const size_t i = (size_t) r.f.layer * (size_t) NEXP + (size_t) r.f.expert;
+            if (i >= (size_t) NL * NEXP) continue;
+            const char* ng = to_revised ? (const char*) r.gu : (const char*) r.was_gu;
+            const char* nd = to_revised ? (const char*) r.dn : (const char*) r.was_dn;
+            if (!r.holds_host_pair) {
+                // Nobody answered what this seat's pair was. Leave the pair exactly where it is rather than guess at
+                // it, and say so: the tier's rows still answer from the revision, but a promotion would not.
+                if (moved.note.empty()) moved.note = "nobody answered what these seats' host pair was, so no pair moved";
+                continue;
+            }
+            if (i < cw.ec_host_gu.size() && i < cw.ec_host_dn.size()) {
+                cw.ec_host_gu[i] = ng;
+                cw.ec_host_dn[i] = nd;
+            }
+            if (ec.host_gu && ec.host_dn) {
+                ck(cudaMemcpy((void*) (ec.host_gu + i), &ng, sizeof(char*), cudaMemcpyHostToDevice), "l3 cow: publish gate pair");
+                ck(cudaMemcpy((void*) (ec.host_dn + i), &nd, sizeof(char*), cudaMemcpyHostToDevice), "l3 cow: publish down pair");
+            }
+            // The pure host pair too -- but only while it still answers the pair this row covered. A parked row owns
+            // its own pageable block (l2_banks.cu:2067-2080 saves and restores exactly these), and taking that block
+            // away from a lease behind its back is the class of bug that ends in a read fault inside memcpy.
+            if (i < cw.cpu_host_gu.size() && i < cw.cpu_host_dn.size()) {
+                const bool still_ours = to_revised ? (cw.cpu_host_gu[i] == r.was_gu || cw.cpu_host_gu[i] == nullptr)
+                                                   : (cw.cpu_host_gu[i] == (const char*) r.gu || cw.cpu_host_gu[i] == nullptr);
+                if (still_ours) {
+                    cw.cpu_host_gu[i] = ng;
+                    cw.cpu_host_dn[i] = nd;
+                } else if (moved.note.empty()) {
+                    moved.note = "a park owns this seat's host block, so only the published pair moved";
+                }
+            }
+            // What to copy FROM: the pair's own bytes, or -- when a revert restores a null original -- the model's
+            // file, through a bounce this row owns. No source and no bounce means this seat cannot be refreshed
+            // here; that is said, not swallowed.
+            char* raw = nullptr;
+            size_t bgs = 0, bds = 0;
+            std::string file_why;
+            const bool need_file = !to_revised && (!ng || !nd);
+            if (need_file && !cow_row_from_file(m, card, r.f.layer, r.f.expert, raw, bgs, bds, file_why)) {
+                if (moved.note.empty()) moved.note = file_why;
+                continue;
+            }
+            const char* sg = need_file ? (const char*) raw : ng;
+            const char* sd = need_file ? (const char*) raw + bgs : nd;
+            if (need_file && (bgs != r.f.gu_bytes || bds != r.f.dn_bytes)) {
+                if (moved.note.empty())
+                    moved.note = "the model's own row is not the length the revision was, so no seat was rewritten";
+                if (raw) cudaFreeHost(raw);
+                continue;
+            }
+            if (sg && sd) {
+                // a first-tier slot holds a copy of the old bytes: rewrite the copy
+                if (slot[i] >= 0 && epg[i] && epd[i]) {
+                    ck(cudaMemcpy((void*) epg[i], sg, r.f.gu_bytes, cudaMemcpyHostToDevice), "l3 cow: refresh first-tier gate");
+                    ck(cudaMemcpy((void*) epd[i], sd, r.f.dn_bytes, cudaMemcpyHostToDevice), "l3 cow: refresh first-tier down");
+                    ++moved.seats;
+                }
+                // and so does the tier's arena row, when this expert has one and its bank is mapped
+                char* seat = nullptr;
+                if (fnx::l2::banks::seat_ptr((int) i, r.f.slot_bytes, seat) && seat) {
+                    ck(cudaMemcpy(seat, sg, r.f.gu_bytes, cudaMemcpyHostToDevice), "l3 cow: refresh arena gate");
+                    ck(cudaMemcpy(seat + r.f.dn_off, sd, r.f.dn_bytes, cudaMemcpyHostToDevice), "l3 cow: refresh arena down");
+                    ++moved.arena;
+                }
+            }
+            if (raw) cudaFreeHost(raw);
+            ++moved.pairs;
+        }
+    }
+    return moved;
+}
+
+}  // namespace
+
+// Step 8z Phase O2: the one door the overlay has, from the engine's own REPL (and through it, from
+// POST /v1/l3/cow). `action` is status | install | revert | revert_all. `install` reads a manifest and its blob -- the
+// two files tools/split_l3_cow_pack writes -- and applies them as ONE change; `revert` takes `row=card:layer:expert`
+// back to what the model answered before; `revert_all` hands every row back at once. `out` carries either the fields a
+// front end prints (` rows= gen= pinned_mib=`) or the reason (`why=`), never both.
+//
+// Every refusal leaves the table exactly as it was, which is what makes it safe to send this command from a loop that
+// is not sure: a manifest naming a row this card cannot describe, a length or a quantization type that is not the
+// card's, a payload whose checksum is not the one the manifest promised, a ceiling that is full, or a boundary that
+// is not quiet. `status` asks no question of the cards and moves nothing, so a runner can read it as often as it likes.
+int Engine::l3_cow(const std::string& action, const std::string& manifest_path, const std::string& blob_path,
+                   const std::string& row, std::string& out) {
+    out.clear();
+    if (!fnx::cow::on()) {
+        out = "why=FNX_L3_COW_MIB is 0: this run pins no revised rows";
+        return 0;
+    }
+    char buf[320];
+    fnx::cow::Stats st = fnx::cow::table().stats();
+    const long long pinned_mib = (long long) (st.bytes / (1024ull * 1024ull));
+    if (action == "status") {
+        std::snprintf(buf, sizeof(buf),
+                      " on=1 ceiling_mib=%lld pinned_mib=%lld rows=%lld installs=%lld reverts=%lld refused=%lld"
+                      " gen=%lld unclaimed_gib=%.2f storage=%s",
+                      (long long) fnx::cow::mib(), pinned_mib, st.rows, st.installs, st.reverts, st.refused, st.gen,
+                      fnx::cow::unclaimed_gib(), cow_storage_word(st.kind).c_str());
+        out = " action=status" + std::string(buf);
+        return 1;
+    }
+    if (action != "install" && action != "revert" && action != "revert_all") {
+        out = "why=action must be status, install, revert or revert_all (got '" + action + "')";
+        return 0;
+    }
+    // ---- make the quiet boundary real, exactly as naturalize_seats() does (engine.cu:2892-2906). This thread is the
+    // one that decodes, so a command read here lands between windows; syncing every card first is what makes "between"
+    // mean something the card agrees with, and the four conditions are the ones l2_naturalize.hpp defines -- lease_zero
+    // included, so a 128 MiB bank still lent to the growth loop owns its rows and nothing is rewritten behind it.
+    for (int c = 0; c < NCARD; ++c) {
+        ck(cudaSetDevice(cb_[(size_t) c]->dev), "l3 cow: set");
+        ck(cudaDeviceSynchronize(), "l3 cow: cards idle");
+    }
+    fnx::nat::Quiet q;
+    q.stream_synced = true;
+    q.no_graph_inflight = !warming_ && !fnx::warm_pass::on();
+    q.lease_zero = !fnx::l2::banks_lease_held();
+    // a decode tier that was never opened cannot be a busy one -- the reading l2_banks.cu:805 stands on, and the
+    // reason the two halves are or'd rather than and'd
+    q.host_idle = (fnx::l2::dec::map(0) == nullptr) || fnx::l2::dec::host_idle();
+    std::string quiet_why;
+    if (!fnx::nat::may_write(q, &quiet_why)) { out = "why=not a quiet boundary: " + quiet_why; return 0; }
+
+    std::vector<fnx::cow::Row> moved_rows;
+    std::string why;
+    if (action == "install") {
+        if (manifest_path.empty() || blob_path.empty()) {
+            out = "why=install wants manifest=<path> and blob=<path>";
+            return 0;
+        }
+        if (!fnx::cow::load_and_apply(manifest_path, blob_path, q, moved_rows, why)) {
+            out = "why=" + why;
+            return 0;
+        }
+    } else if (action == "revert") {
+        // row=card:layer:expert. Parsed strictly: a revert that guessed which of the three was missing would hand
+        // somebody else's expert back.
+        long long v[3] = {-1, -1, -1};
+        size_t p = 0, part = 0;
+        while (part < 3 && p <= row.size()) {
+            const size_t colon = row.find(':', p);
+            const std::string tok = row.substr(p, colon == std::string::npos ? std::string::npos : colon - p);
+            char* end = nullptr;
+            v[part] = (long long) std::strtoll(tok.c_str(), &end, 0);
+            if (tok.empty() || (end && *end)) break;
+            ++part;
+            if (colon == std::string::npos) break;
+            p = colon + 1;
+        }
+        if (part != 3 || v[0] < 0 || v[1] < 0 || v[2] < 0) {
+            out = "why=revert wants row=card:layer:expert (got '" + row + "')";
+            return 0;
+        }
+        fnx::cow::Row back;
+        if (!fnx::cow::table().revert((int) v[0], (int) v[1], v[2], q, back, why)) { out = "why=" + why; return 0; }
+        moved_rows.push_back(back);
+    } else {
+        if (!fnx::cow::table().revert_all(q, moved_rows, why)) { out = "why=" + why; return 0; }
+    }
+
+    const bool to_revised = (action == "install");
+    const CowMoved moved = cow_move_pairs(m_, moved_rows, to_revised);
+    st = fnx::cow::table().stats();
+    std::snprintf(buf, sizeof(buf), " rows=%zu gen=%lld pinned_mib=%lld pairs=%lld first_tier_seats=%lld arena_rows=%lld",
+                  moved_rows.size(), st.gen, (long long) (st.bytes / (1024ull * 1024ull)), moved.pairs, moved.seats,
+                  moved.arena);
+    out = " action=" + action + std::string(buf) + (moved.note.empty() ? "" : " note=" + moved.note);
+    std::fprintf(stderr,
+                 "fnx: l3 cow: %s -- %zu row(s), generation %lld, %lld MiB page-locked of a %lld MiB ceiling;"
+                 " %lld host pair(s) moved, %lld first-tier seat(s) and %lld arena row(s) rewritten%s%s\n",
+                 action.c_str(), moved_rows.size(), st.gen, (long long) (st.bytes / (1024ull * 1024ull)),
+                 (long long) fnx::cow::mib(), moved.pairs, moved.seats, moved.arena,
+                 moved.note.empty() ? "" : " -- note: ", moved.note.empty() ? "" : moved.note.c_str());
+    return 1;
+}
 
 // FNX_PF_DELTA_FOLD_SRC: read the streamed-row ledger before the first prompt pass instead of after it.
 // run/20261222-074007/s3bon ran the only pass this process streams thousands of experts through -- the warm

@@ -277,6 +277,25 @@ class ThreeLayerContractTestCase(unittest.TestCase):
                          " a 1.50 GiB reservation and the growth loop stopped distilling\n%s" % answer)
         self.assertAlmostEqual(float(answer["l2_defer_margin_gib"]), 0.24, places=3,
                                msg="the runtime margin for a 12 GiB card is 2 %% of it: %s" % answer)
+        # Phase O1: the clean lane and the unowned-seat fill default to THE BOOT, so a full-auto grow boot reaches
+        # the engine with both ON. Nothing in the plan set these two names -- l2_bank_pick.hpp answered them from
+        # fnx::zero_boot(), which is exactly the seam that hid Bug A.
+        self.assertEqual(answer["bank_clean_first"], "1",
+                         "a zeroboot-grow boot did not price the clean lane first: %s" % answer)
+        self.assertEqual(answer["bank_seat_fill"], "1",
+                         "a zeroboot-grow boot left promote(mode=\"empty\")'s empty seats with nobody to close them: %s"
+                         % answer)
+        # Step 8z Phase O2: the copy-on-write overlay is a PINNED ceiling, and grow deliberately sets nothing for it --
+        # an overlay nobody has measured inside a 56 GiB cgroup must not be pinned by a default. src/l3_cow.hpp reads
+        # the name once, at boot, and 0 means no table and no allocation, so the supply road (expert_fill -> l3_pool /
+        # the L2 banks / the prefill cut / the L1 host pairs) stays on the model's own file.
+        self.assertEqual(answer["l3_cow_mib"], "0",
+                         "a grow boot armed an overlay the operator never named: %s" % answer)
+        self.assertAlmostEqual(float(answer["cow_gib"]), 0.0, places=3,
+                               msg="a boot with no overlay billed the RAM plan for one: %s" % answer)
+        # and the one line the operator reads at boot says so: fnx::mem::plan_line prints ` cow <gib>` only when the
+        # plan is holding room back, so an unarmed boot prints the line it has always printed
+        self.assertNotIn(" cow ", " ".join(answer["_plan"]), "a plan with no overlay printed one: %s" % answer["_plan"])
         self.assertEqual(answer["pool_too_small"], "0")
         self.assertEqual(answer["pool_no_pool"], "0")
         # 8 GiB, not 10: Step 8z M3 column 3 rebands the pool on purpose. The v3 A/B's Case 1 arm took a 14.4 GiB
@@ -310,10 +329,12 @@ class ThreeLayerContractTestCase(unittest.TestCase):
         same class of bug as Bug A one layer up: the number a boot runs on has to be the number the operator wrote.
         """
         out, pairs, launcher_out, resolved, answer = self.chain(
-            **{"L3_CAP_MIB": "6144", "STRATA_TP_MLOCK_MAX_GIB": "24",
+            **{"L3_COW_MIB": "4096", "L3_CAP_MIB": "6144", "STRATA_TP_MLOCK_MAX_GIB": "24",
                "STRATA_TP_MEM_SWAP_MAX": "32", "STRATA_TP_CPU_PCT": "75"})
         named = dict(one.split("=", 1) for one in pairs)
         self.assertEqual(named.get("FNX_L3_CAP_MIB"), "6144", "layer 1 dropped the named pool bound")
+        self.assertEqual(named.get("FNX_L3_COW_MIB"), "4096",
+                         "layer 1 never planned the pinned ceiling the operator named: %s" % out)
         self.assertEqual(named.get("STRATA_TP_MLOCK_MAX_GIB"), "24", "layer 1 dropped the named lock ceiling")
         self.assertEqual(resolved.get("STRATA_TP_MEM_SWAP_MAX"), "32", "layer 2 resolved the named swap away")
         self.assertEqual(launcher_out.count("PLANEVT LAUNCHER_CPU_PCT=75"), 1,
@@ -329,6 +350,26 @@ class ThreeLayerContractTestCase(unittest.TestCase):
         self.assertEqual(answer["plan_ok"], "1", "a named 6144 + 24 has to pass the plan on this box")
         self.assertEqual(answer["pool_too_small"], "0")
         self.assertEqual(answer["zero_boot"], "1")
+        # Phase O1: the operator named pool bound, lock ceiling, swap and CPU share -- NOT the bank knobs, so they
+        # follow the boot. A named arm that banks must still price clean first and close its own seats.
+        self.assertEqual(answer["bank_clean_first"], "1", "a named arm lost the clean lane: %s" % answer)
+        self.assertEqual(answer["bank_seat_fill"], "1", "a named arm lost the seat fill: %s" % answer)
+        # Phase O2 through the same named arm: the engine has to ANSWER 4096, and the plan has to hold that much room
+        # back (src/l3_cow.hpp's static-init note -> engine/src/tpopt/tp_opt.hpp:556 / :568 -> need). An operator who
+        # named the pool bound himself keeps it -- the overlay shrinks a formula, never a declaration -- but the
+        # promise still moves `need`, which is the number the boot is refused or allowed on.
+        self.assertEqual(answer["l3_cow_mib"], "4096",
+                         "the named pinned ceiling never reached the engine: %s" % answer)
+        self.assertAlmostEqual(float(answer["cow_gib"]), 4.0, places=3,
+                               msg="the plan did not bill the overlay the operator declared: %s" % answer)
+        # `fnx: plan:` carries the promise (tp_opt.hpp:607), and the promise is inside `need`: the boot that gets
+        # allowed or refused is allowed or refused WITH the overlay counted, not after it. The named 6144/card pool
+        # above is unchanged on purpose -- an operator's declaration is not shrunk by another formula.
+        self.assertIn(" cow 4.00 ", " ".join(answer["_plan"]),
+                      "the boot never printed the room it is holding back: %s" % answer["_plan"])
+        self.assertGreaterEqual(float(answer["need_gib"]), 4.0,
+                                "need was computed as though no overlay existed: %s" % answer)
+        self.assertEqual(answer["plan_ok"], "1", "a 4 GiB overlay plus a named pool does not fit this box: %s" % answer)
 
     def test_switch_classic_strips_every_knob_the_engine_would_otherwise_read(self):
         """Case 3: the classic route must reach the engine with NO growth knob alive.
@@ -347,7 +388,12 @@ class ThreeLayerContractTestCase(unittest.TestCase):
                      "FNX_MLOCK_ORDER", "FNX_MLOCK_TOK_MIN_MIB", "STRATA_TP_MLOCK_MAX_GIB",
                      "STRATA_TP_MEM_SWAP_MAX", "STRATA_TP_CPU_PCT", "STRATA_TP_MEM_CAP_GIB", "FNX_CPU_PCT",
                      "FNX_ZB_PF_SEED", "FNX_L3_DROP_PROMOTED", "FNX_L2_DYN_SHAPE", "FNX_L2_DYN_MIN_GAIN_PT",
-                     "FNX_L2_DYN_SHAPE_REF_TOKENS", "FNX_L2_RESERVE_GIB", "FNX_L2_EXTERNAL_RESERVE_GIB"):
+                     "FNX_L2_DYN_SHAPE_REF_TOKENS", "FNX_L2_RESERVE_GIB", "FNX_L2_EXTERNAL_RESERVE_GIB",
+                     # Phase O1's four. Their DEFAULT is fnx::zero_boot(), so a value an operator left in a shell
+                     # must not follow the automatic fallback into classic; FNX_L2_BANK_MIB itself is a knob classic
+                     # reads as well, and stays out of the strip list on purpose.
+                     "FNX_L2_BANK_CLEAN_FIRST", "FNX_L2_SEAT_FILL", "FNX_L2_BANK_SEAT_FILL_ROWS",
+                     "FNX_L2_BANK_SEAT_FILL_MIB"):
             self.assertIn(name, unsets, "%s is not stripped for classic:\n%s" % (name, plan))
             self.assertNotIn("%s=" % name, plan, "%s is still being set for classic" % name)
         # the launcher resolved these names; the classic strip list must cover every one of them that is a knob
@@ -376,6 +422,23 @@ class ThreeLayerContractTestCase(unittest.TestCase):
                                msg="classic's unset reserve is no longer 2.0 GiB: %s" % answer)
         self.assertAlmostEqual(float(answer["l2_reserve_gib"]), 2.0, places=3,
                                msg="classic keeps 2.0 GiB whatever the external floor says: %s" % answer)
+        # Phase O1: the same rule one layer further down. clean_lane_first() / seat_fill_on() default to
+        # fnx::zero_boot(), so a STRIPPED environment must reach classic with the park-first lane it has always
+        # priced in and with no seat fill at all -- one flipped byte here is a demote that parks RAM classic never
+        # paid for.
+        self.assertEqual(answer["bank_clean_first"], "0",
+                         "a stripped environment priced the clean lane first under classic: %s" % answer)
+        self.assertEqual(answer["bank_seat_fill"], "0",
+                         "a stripped environment filled seats classic never had: %s" % answer)
+        # Phase O2, one layer further: classic never learned src/l3_cow.hpp, and the ceiling is read at boot, so an
+        # inherited FNX_L3_COW_MIB would page-lock RAM behind a tier that cannot ask for it. GROW_KNOBS now carries
+        # the name, which is what makes the strip reach the engine as 0 -- and the RAM plan stays unbilled.
+        self.assertEqual(answer["l3_cow_mib"], "0",
+                         "a stripped environment armed the copy-on-write overlay for classic: %s" % answer)
+        self.assertAlmostEqual(float(answer["cow_gib"]), 0.0, places=3,
+                               msg="classic was billed room for an overlay it cannot pin: %s" % answer)
+        self.assertNotIn(" cow ", " ".join(answer["_plan"]),
+                         "a stripped classic boot printed an overlay it cannot pin: %s" % answer["_plan"])
 
 
     # ---- Step 8z M3: the four figures the v3 A/B left on the table, checked across the hand-offs -----------------

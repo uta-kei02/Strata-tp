@@ -251,7 +251,7 @@ if(STRATA_BUILD_TESTS)
           bank_split_test l2_naturalize_test bank128_delta_test l2_swap_plan_test delta_fold_parity_test
           conv_budget_test l4_catalog_engine_test l4_bank_fill_test l4_delta_catalog_test l4_catalog_reload_test
           l5_stage_test l6_direct_test l6_idle_test l7_adopt_test zb_cluster_fill_test l8_tap_rules_test
-          zb_warm_lay_test generalized_m1_test generalized_m2_test lifecycle_sim_test)
+          zb_warm_lay_test generalized_m1_test generalized_m2_test lifecycle_sim_test l3_cow_test)
     add_executable(split_${_tt} ${_sp}/tools/${_tt}.cpp)
     # ${_sp_quant} is engine/include: generalized_m1_test reads the host-RAM planner out of
     # engine/src/tpopt/tp_opt.hpp, and that header reaches strata/kernels/cpu/cgroup_cpu.hpp for the cgroup's
@@ -264,6 +264,31 @@ if(STRATA_BUILD_TESTS)
     target_link_libraries(split_${_tt} PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     add_test(NAME split_${_tt} COMMAND split_${_tt})
   endforeach()
+  # l3_cow_test is the only unit here that packs and decodes real quantized bytes, so it calls the engine's own
+  # reference quantizers (src/quant/act_ref.cpp: quantize_q8_0_ref / quantize_q4_0_ref) rather than a copy of them:
+  # a baked row is byte for byte what the shipped layer would have written. cmake/backends/quant.cmake:21 builds that
+  # file -ffp-contract=off for exactly that bit-for-bit claim, and a desk target that built it another way would grade
+  # the packer against a compiler that rounds differently. A source property is per directory scope, so this cannot
+  # reach the strata_quant target the engine itself links.
+  if(TARGET split_l3_cow_test)
+    # Phase O2-b grades the mother ship's super-codebook types against an INDEPENDENT decoder too, not only the one
+    # the packer ships with: engine/metal/src/ref_quant.cpp is ggml-quants.c's dequantize_row_iq* transcribed at
+    # 3cf03257, and an encoder checked against its own decoder alone is how a wrong IQ3_XXS grid reads as a plausible
+    # expert. It reads ggml's own headers (engine/third_party/ggml), and it is built with the SAME -ffp-contract as
+    # this unit -- the two decoders are compared bit for bit, so they have to round the same way, while act_ref.cpp
+    # below keeps -ffp-contract=off for its own byte-for-byte claim.
+    target_sources(split_l3_cow_test PRIVATE ${_sp}/../quant/act_ref.cpp ${_sp}/../../metal/src/ref_quant.cpp)
+    target_include_directories(split_l3_cow_test PRIVATE ${_sp}/../../metal/src ${_sp}/../../third_party/ggml)
+  endif()
+  set_source_files_properties(${_sp}/../quant/act_ref.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  # the packer: float32 (gate, up, down) in, one TP-sliced native quantized row plus manifest out. The desk tool of
+  # the same arithmetic src/l3_cow_test.cpp grades, and the thing Phase O3's external distiller will call.
+  add_executable(split_l3_cow_pack ${_sp}/tools/l3_cow_pack_main.cpp ${_sp}/../quant/act_ref.cpp)
+  target_include_directories(split_l3_cow_pack PRIVATE ${_sp}/src ${_sp}/tools ${_sp_quant})
+  target_compile_definitions(split_l3_cow_pack PRIVATE FNX_NCARD=${_n0} FNX_27B=0)
+  target_compile_features(split_l3_cow_pack PRIVATE cxx_std_17)
+  set_target_properties(split_l3_cow_pack PROPERTIES CUDA_ARCHITECTURES OFF)
+  target_link_libraries(split_l3_cow_pack PRIVATE Threads::Threads)
   # the load-time conversion's oracle tool (tests/split/convert_check.py compares its output with gguf-py on a real file; not a ctest)
   add_executable(split_convert_dump ${_sp}/tools/convert_dump.cpp ${_sp}/src/gguf.cpp)
   target_include_directories(split_convert_dump PRIVATE ${_sp}/src ${_sp}/tools)

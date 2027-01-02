@@ -78,6 +78,16 @@ long long seats_free();
 // pays one read and changes nothing.
 bool span_live(size_t off, size_t bytes);
 
+// Step 8z Phase O2 (src/l3_cow.hpp): where a SEATED row's bytes lie inside the arena, so a revised expert can be
+// written into the seat it already holds instead of waiting for the tier to trade it out. `dst` is that row's first
+// byte; its two halves sit at dst and dst + dn_off, exactly as the arena cut them. False -- and `dst` untouched --
+// when no banked arena is up, when the row is not seated, when a bank lease owns the tier, or when a demote or a
+// promote is crossing: the lease's own mutex is taken with try_lock and never waited on, so a caller on a decode
+// boundary cannot invert the lease -> table order (l2_offload.cu:2229). `bytes` is the row's whole length: a span
+// whose bank is unmapped is refused too, because writing into it is what faults. The caller writes with cudaMemcpy --
+// the arena is device-only access (l2_banks.cu:167-190) and a host memcpy into it faults.
+bool seat_ptr(int i, size_t bytes, char*& dst);
+
 struct Status {
     bool enabled = false;          // the arena is banked
     std::string state = "unavailable";   // active | partial_l3 | demoted_l3 | unavailable
@@ -95,6 +105,12 @@ struct Status {
     // this lease still answers from L3 (parked block or the model's own file) - which is the number the prefill
     // staging safety valve reads before it lets a kernel touch a table row.
     long long free_mib = 0, free_slots = 0, park_rows = 0;
+    // Step 8z Phase O1 (2): the OTHER seat ledger. The three above are the rows THIS lease parked and a refill owns;
+    // these two count the rows a seat fill landed into mapped arena bytes that owned nobody -- the tail the first
+    // fill never reached, and the spans whose parked record went stale. They are reported apart because one is a RAM
+    // debt and the other is the arena closing. Both stay 0 until a fill runs, and a fill only runs on a banked arena
+    // (FNX_L2_BANK_MIB>0) with FNX_L2_SEAT_FILL on, so a default run's status is the status it always was.
+    long long seat_fill_rows = 0, seat_fill_mib = 0;
     double last_demote_ms = 0, last_promote_ms = 0;
     // FNX_L2_BANK_CLASS only (design 2.2): what the class row said the last time a demote priced one, shaped
     // "FREE:6,L2_COLD:36" with no spaces so it travels as one value of the status line, and how many of the youngest
@@ -177,6 +193,39 @@ Outcome promote(Model& m, long long restore_mib, bool all, bool empty_slots = fa
 // lease -> table lock order. `max_rows` and `max_bytes` cap one call, so the fill costs the next token a bounded
 // piece of one boundary and nothing else.
 long long refill_parked(Model& m, int max_rows, long long max_bytes);
+
+// ------------------------------------------------------------------ Phase O1 (2): filling the seats that own nobody
+//
+// refill_parked() brings back the rows THIS lease parked. That leaves two kinds of empty seat with nobody for them:
+// the arena tail the first fill never reached, and any span whose parked record went stale when a trade gave the
+// entry a seat of its own. fill_seats() fills exactly those, hottest row first, evicting and parking nothing, and
+// converges by itself: each call lands a bounded handful until no seat is left that a row can fit into.
+//
+// The ranking is the caller's: `heat` is an nidx-wide pick/pool statistic (higher first), and null answers the
+// arena's own coldness order -- the entry order setup() laid the rows in (l2_bank_pick.hpp:1-10). The selection
+// itself -- smallest seat that fits, no overlap with a seated row or with a parked row's span, rows and bytes both
+// capped -- is plan_seat_fill(), a pure function of the same header, so tools/l2_bank_pick_test.cpp grades the very
+// arithmetic the card acts on.
+//
+// `supply` is where a row's bytes come from before the model's file is asked for them: a page-locked row the L3
+// pool is holding right now costs zero file reads. It is a pair of callbacks because the pool's answer is a pin --
+// the reference must outlive the copy and no other code may drop the row under it. Null, or an acquire that answers
+// null, falls back to the model's own file (or the cut bank made for that row), which is the road refill walks for
+// a clean-dropped row and never a second read of anything the refill is already reading.
+//
+// Returns the rows landed, and leaves `why` saying why it landed none: no banked arena, a lease or a hand-back
+// crossing (try_lock, never a wait), a card that could not answer a row, or a pick map that refused the batch -- in
+// every case with nothing half-written and the tier exactly as it was.
+struct SeatSupply {
+    // Hand back this card's slice of (layer, expert) as `*bytes` readable host bytes, or null. The reference, if
+    // any, belongs to the acquire until the matching release -- the copy happens between the two.
+    const char* (*acquire)(void* ctx, int layer, int expert, int card, size_t* bytes);
+    void (*release)(void* ctx, int layer, int expert, int card, const char* row);
+    void* ctx = nullptr;
+};
+
+long long fill_seats(Model& m, const unsigned long long* heat, int max_rows, long long max_bytes,
+                     const SeatSupply* supply, std::string& why);
 
 // Has this lease already handed the block containing `p` back to the host? A parked row's bytes live in a plain
 // pageable block, and the prompt path reads them LATER than it latches them: prefill.cu:1610-1621 puts a table

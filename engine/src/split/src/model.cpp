@@ -4,6 +4,7 @@
 #include "env.hpp"
 #include "expert_residency.hpp"
 #include "expert_fill.hpp"
+#include "l3_cow.hpp"   // FNX_L3_COW_MIB: a revised expert row, asked from the same three places
 #include "l2_offload.hpp"
 #include "load_trace.hpp"
 #include "memlock.hpp"
@@ -1009,7 +1010,8 @@ static bool cold_direct_fill_on() {
 // is cleared on an answer. The only calls here that can throw are the two type-table ones, and both are caught: a file
 // this loader cannot read is a file that leaves the layer on the path it has always had.
 static fnx::expert_fill::RowGeo row_geo_of_tensors(const Tensor& tg, const Tensor& tu, const Tensor& td, int ff0,
-                                                  int ff1, long long min_experts, const char** why) {
+                                                  int ff1, int card, int layer, long long min_experts,
+                                                  const char** why) {
     fnx::expert_fill::GeoIn gi;
     gi.ff0 = ff0;
     gi.ff1 = ff1;
@@ -1031,11 +1033,15 @@ static fnx::expert_fill::RowGeo row_geo_of_tensors(const Tensor& tg, const Tenso
     if (why) *why = nullptr;
     fnx::expert_fill::RowGeo rg;
     fnx::expert_fill::row_geometry(gi, rg, why);
+    // Step 8z Phase O2: a registered revision of THIS card's row of THIS layer answers before the file does. The card
+    // and the layer have to travel with the geometry for that -- the same expert of the same layer is a different half
+    // of the row on the other card -- and with the switch off bind() changes nothing at all.
+    if (rg.ok) fnx::cow::bind(rg, card, layer);
     return rg;
 }
 
-void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
-               Store* store, bool host_experts) {
+void load_card(Stager& st, CardW& c, int card_idx, const std::vector<std::vector<char>>& resident,
+               const std::vector<double>* arena_score, Store* store, bool host_experts) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
     Up up{c, store};
     auto L = [&](int l, const char* s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
@@ -1111,7 +1117,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     const char* cold_why = nullptr;
     auto file_row_geo = [&](int l) -> fnx::expert_fill::RowGeo {
         return row_geo_of_tensors(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), L(l, "ffn_down_exps.weight"),
-                                  c.ff0, c.ff1, NEXP, &cold_why);
+                                  c.ff0, c.ff1, card_idx, l, NEXP, &cold_why);
     };
     for (int l = 0; l < NL; ++l) {
         LayerW& w = c.L[l];
@@ -2486,7 +2492,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     for (int c = 0; c < NCARD; ++c)
         th.emplace_back([&, c] {
             try {
-                load_card(st, cards[c], resident, arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
+                load_card(st, cards[c], c, resident, arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
                           how == Load::HOLD || !resident.empty());
             } catch (const std::exception& e) {
                 errs[c] = e.what();
@@ -2636,7 +2642,7 @@ void Model::prepare_cold_pools() {
             const Tensor* td = g.find(base + "ffn_down_exps.weight");
             if (!tg || !tu || !td) continue;
             const char* why = nullptr;
-            const fnx::expert_fill::RowGeo rg = row_geo_of_tensors(*tg, *tu, *td, c.ff0, c.ff1, NEXP, &why);
+            const fnx::expert_fill::RowGeo rg = row_geo_of_tensors(*tg, *tu, *td, c.ff0, c.ff1, (int) ci, l, NEXP, &why);
             if (!rg.ok || rg.gs != gs || rg.gs + rg.ds != gs + ds) {
                 std::fprintf(stderr,
                              "fnx: card %d layer %d keeps no cold pool: the file's expert row is %llu + %llu bytes, %s\n", c.dev, l,

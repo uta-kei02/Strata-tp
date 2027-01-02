@@ -345,12 +345,13 @@ page-cache reclaim, which is 75% of 32 logical CPUs here (`:877`).
 | `FNX_L2_RESERVE_GIB`, `FNX_L2_EXTERNAL_RESERVE_GIB` | one formula for a tier card's reservation: unset keeps `classic`'s 2.0 GiB, `auto` asks `clamp(max(1.0, 10 %, external), 0.5, 25 %)`, a number means that number (`engine/src/split/src/l2_reserve.hpp:55-96`) |
 | `FNX_L2_DEFER_CONTRACT`, `FNX_L2_DEFER_MARGIN_GIB` | a reservation is a promise for the life of the process, not the moment it was printed: the tier holds its own later asks (fold, expert tables, decode windows, probe, **and one prompt chunk**) out of its arena's envelope, keeps a runtime margin of `clamp(max(0.20, 2 %), 0.20, 0.75)` GiB, and asks a slot widening only for what fits above the floor **with the old envelope still held** (`engine/src/split/src/l2_defer.hpp:162` / `:185` / `:205`, `src/split/src/l2_pf.cu:550` / `:697`) |
 | `FNX_L2_DYN_SHAPE` | the re-lay is sized by the turn: `ref_picks = ref_tokens x TOPK x NL`, so a 70-token turn asks 57 of 256 pairs and a long turn asks the full 256 (`engine/src/split/src/l2_dyn_shape.hpp:106`, `:135`) |
+| `FNX_L3_COW_MIB` | **0 = off**: the pinned ceiling of the L3 copy-on-write table, in MiB. A revised `(card, layer, expert)` row then answers from `expert_fill` in every tier; off allocates nothing and moves no branch (`engine/src/split/src/l3_cow.hpp:60-91`, Phase O2) |
 
 | Gate | What was measured |
 |---|---|
-| Gate S-v2 (desk, `CUDA_VISIBLE_DEVICES=""`) | `engine/src/split/tools/lifecycle_sim_test.cpp`: **13 / 13 phases** - boot plan to real pool sizes on four boxes, a cold-start warm pass not bypassed, the ring byte-exact at `slots=1`, a 6,144-row streaming pass, a 69-row bypass writing 108 and 400 rows, `classic` unchanged, cut volumes and bounds, empty pool to seeded pool to 50 decode windows, the tier's own seeding, four-box calibration, 8 / 12 / 16 / 24 GiB tier cards with the tier's own later asks subtracted (the 5070's measured 481 MiB) **plus the boot that died at `hc read` replayed** (chunk 0.163 GiB reserved, 0.230 GiB of headroom above the floor, no doomed widening, and the reservation receipt read back LABEL by LABEL so a number cannot stand under its neighbour's name), and the re-lay at the real picks scale - plain plus **ASan+UBSan x3** and **TSan x3** all clean, and the **three-layer contract** (`prod_8010_ctl.sh --dry-run` through the real `out/run_strata_tp.sh` into the C++ parsers) **6 / 6** |
-| Gate A (desk) | 56 C++ units, **55 pass** (`card_check_test` alone needs a card), build diagnostics **0**; ASan 15 units x3 and TSan 3 units x3 clean |
-| Gate B (linked stage) | incremental `build_sm75` rc=0, resource table **0 diff lines**, 3,542 symbols unchanged and added 0, SASS md5 **0 diff lines**; shipping binary `443db65350dbde071a851c9350f419be` untouched |
+| Gate S-v2 (desk, `CUDA_VISIBLE_DEVICES=""`) | `engine/src/split/tools/lifecycle_sim_test.cpp`: **17 / 17 phases** - boot plan to real pool sizes on four boxes, a cold-start warm pass not bypassed, the ring byte-exact at `slots=1`, a 6,144-row streaming pass, a 69-row bypass writing 108 and 400 rows, `classic` unchanged, cut volumes and bounds, empty pool to seeded pool to 50 decode windows, the tier's own seeding, four-box calibration, 8 / 12 / 16 / 24 GiB tier cards with the tier's own later asks subtracted (the 5070's measured 481 MiB) **plus the boot that died at `hc read` replayed** (chunk 0.163 GiB reserved, 0.230 GiB of headroom above the floor, no doomed widening, and the reservation receipt read back LABEL by LABEL so a number cannot stand under its neighbour's name), and the re-lay at the real picks scale, plus Phase O1's lane order and 128 MiB banks kept inside the two-tier contract with the unowned seats closing by themselves (phases 14 / 15), plus Phase O2's copy-on-write overlay - off is the boot that was, on and every tier answers the revised row, a lying manifest / a type the card does not have / a torn payload refused with the table unmoved, and a revert back to the original bytes and the original host pair with no leak - and the pinned ceiling inside the host RAM plan on four boxes (phases 16 / 17) - plain plus **ASan+UBSan x3** and **TSan x3** all clean, and the **three-layer contract** (`prod_8010_ctl.sh --dry-run` through the real `out/run_strata_tp.sh` into the C++ parsers) **6 / 6** |
+| Gate A (desk) | 57 C++ units, **56 pass** (`card_check_test` alone needs a card), build diagnostics **0**; ASan 18 units x3 and TSan 5 units x3 clean - LeakSanitizer inside `l3_cow_test` is what caught the re-bake leak |
+| Gate B (linked stage) | incremental `build_sm75` rc=0, resource table **0 diff lines**, 3,542 symbols unchanged and added 0, SASS md5 `c900ea9d9ceede5adeee41a814250396` **0 diff lines** over 14,410,335 lines; stage `91bec11109cec7b02d9b9dcc45bd2594`; shipping binary `443db65350dbde071a851c9350f419be` untouched |
 
 | Three turns, same prompts, instrumentation on | M2 `auto` | M3 `auto` |
 |---|---|---|
@@ -410,6 +411,80 @@ an estimate - would sit on every layer's critical path. And `.bank128` for Prefi
 showed a `slot fills` gain worth 48.8 GiB of NVMe. Both stay unimplemented. The full record, including the live
 `zeroboot-grow` audit and what is still unproven:
 [`docs/step8z_generalized_tier_autotuning.md`](docs/step8z_generalized_tier_autotuning.md).
+
+Phase O1 (online distill, part 1) wired the two roads a `FNX_L2_BANK_MIB=128` tier needs before anybody can
+borrow 128 MiB mid-run and give it back. A zero boot had been paying a *parked* copy of bytes the model's own
+GGUF answers a moment later, because `demote()` priced the park lane first; the order is now a pure function
+(`engine/src/split/src/l2_bank_pick.hpp:473`, `:488`) that defaults to the boot, so a rebuildable row goes
+**clean** - `Lane.blk_bytes == 0`, nothing malloced, Host RAM delta 0 - and only an unrebuildable one is ever
+parked. Bank rounding moved into `bank_logical_bytes()` (`:452`) and rounds **down**, so a bank can never take
+the first byte of the room the two-tier contract promised the growth loop. What a hand-back leaves behind is
+worse than empty seats: `refill_parked()` only returns rows *this* lease parked, so the arena tail and every
+span whose record went stale owned nobody, and a point policy would evict a colder expert to move a hotter one
+into a seat that was already free. `banks::fill_seats()` (`engine/src/split/src/l2_banks.cu:2613`) fills exactly
+those - hottest first, smallest seat that fits, supplied by an `l3_pool::peek()` (zero extra page-locked bytes)
+or the same file road the refill walks, `cudaMemcpy` only because the arena is device-only access - from the four
+standstills (`engine/src/split/src/l2_offload.cu:4126` before the 1-for-1 trade, `:2228`, `:4888`, `:5108`),
+evicting and parking nothing, and it closes by itself: each round lands a bounded handful until no seat a row
+fits into is left. Four knobs, all defaulting to the boot and all stripped for classic:
+`FNX_L2_BANK_CLEAN_FIRST`, `FNX_L2_SEAT_FILL`, `FNX_L2_BANK_SEAT_FILL_ROWS` (8) and `..._MIB` (256). With
+`FNX_L2_BANK_MIB=0` - what production runs today - there is no banked arena, so none of this code runs, and
+**the road has therefore not been exercised on the card yet**: Gate S's two new phases (14: lane order, and 128
+MiB banks inside the two-tier contract on four card sizes plus this box's 5070; 15: clean drop ->
+`promote(mode="empty")` -> 123 parked plus 369 unowned seats closing with zero overlap and zero eviction, refused
+while a lease is held) are the proof until a banked boot is switched on.
+
+Phase O2 (online distill, part 2) is where a weight that was never in the GGUF gets to stand. One pinned table
+(`engine/src/split/src/l3_cow.hpp`) keeps a TP-sliced native quantized row for one `(card, layer, expert)`, and
+`expert_fill` answers it *before* the file does (`engine/src/split/src/expert_fill.hpp:243`, asked at the head of
+`fill_row` `:262` and `fill_row_split` `:301`) - so the cold pools, the banked arena's `fill_seats()`, the prompt
+stage and the engine's own row read start reading the revision without anybody wiring them to it. The geometry has
+to carry the card with it for that (`engine/src/split/src/model.cpp:1039`, `engine/src/split/src/l2_banks.cu:359`):
+the same expert is a different half of the row on the other card. The memory is page-locked because the first tier
+is DMA'd out of `cpu_host_gu` / `cpu_host_dn` (`engine/src/split/src/moe.cuh:110-113`); the ceiling is
+`FNX_L3_COW_MIB` (**default 0 = off**: no allocation, not one branch of the old path moved), the allocator arrives
+by hook - the engine binds `cudaHostAlloc` (`engine/src/split/src/engine.cu:1471-1480`), a desk test binds the
+heap, and a run whose allocator never bound *refuses* an install instead of quietly handing over pageable bytes.
+The host RAM plan is told up front: `fnx::mem::note_cow_reserve()` (`engine/src/tpopt/tp_opt.hpp:833`) bills the
+ceiling **minus** what already stands, because standing bytes are inside `self_nonreclaimable_bytes()` already -
+so `L3_CAP_MIB=auto` leaves the cold pools the room a later install would otherwise need (this 56 GiB box:
+`l3_cap 4,875 -> 4,300 MiB/card` at a 4 GiB ceiling, `plan_ok` still 1). Every write lands on the same quiet
+boundary the tier's own seats move on (`engine/src/split/src/l2_naturalize.hpp:602-617`), so a `demote` with a
+lease out is a refusal, and `promote(mode="empty")` is what opens the door again. Two doors read and rewrite the
+table: the engine's `L3COW action=status|install|revert|revert_all` (`engine/src/split/tools/sfnx.cpp:1599`) and
+`POST /v1/l3/cow` (`terminal/serve/server.py:10642`), which answers 400 when the run has no door, 409 when this is
+not the moment, and 503 with the ledger when the ceiling is full - `status` polls without taking the FIFO, the
+three writes take it. A shared packer (`engine/src/split/src/l3_cow_pack.hpp`, built as `split_l3_cow_pack`) turns
+float32 `(gate, up, down)` into that TP-sliced row plus a manifest: F32 / Q8_0 / Q4_0 / IQ4_NL / Q2_0 get baked -
+Q8_0 and Q4_0 through the engine's own reference quantizers (`engine/src/quant/act_ref.cpp`), so the bytes are
+bit-for-bit what the shipped layer would have written - and every other type the loader knows is carried as a
+byte-exact pass-through. Round trip, measured through the engine's real decoders
+(`engine/include/strata/artifact/dequant.hpp`): worst error 0.5408 |d| for Q8_0 (format bound 0.6), 0.6038 for
+Q4_0 (1.0), 11.997 for IQ4_NL (12.5), 0.5000 for Q2_0 (0.55). Phase O2-b added the four super-codebook types the
+mother ship's `gu` side actually ships - `IQ3_XXS` / `IQ3_S` / `IQ2_S` / `IQ4_XS` (`l3_cow_pack.hpp:197-712`, with
+the shipped grids read from `strata/quant/strata-quant-common.h`) - and graded every one of them against an
+*independent* decoder as well as the packer's own: `engine/metal/src/ref_quant.cpp` is ggml-quants.c transcribed at
+3cf03257, and on 2,048 random valid blocks per type and on one mother-ship expert's real packed rows the two
+decoders agree block for block (0 differences). Rebuilt at the model's own geometry (`gu_in 2560`, `n_ff 640`,
+`dn_out 2560`, both TP=2 cards), one expert costs 677 ms for `IQ3_XXS+IQ4_NL` and 2,936 ms for `IQ2_S+IQ4_NL`, and
+rebuilds at cosine 0.9715 / 0.9694 / 0.9910 / 0.9969 (`IQ3_XXS` / `IQ2_S` / `IQ3_S` / `IQ4_XS` gate side, against
+float32 drawn at a SwiGLU matrix's own scale); the byte counts come out the same as the shipped ledger's lines -
+2,176,000 / 1,971,200 / 2,329,600 / 2,662,400 per expert, 627,200 + 460,800 per card seat
+(`strata_env/Strata-data/packs/iq3_s/native_experts.txt`). Both distillers call it through one face:
+`out/Strata/tools/l3_cow_pack.py` (pack / verify / facts over the packer binary, and install / status / revert
+against `POST /v1/l3/cow`, atomic tmp-then-rename, every refusal named and leaving nothing behind). Gate S grew to 17 phases (16: off is the boot that
+was, and on, every tier answers the revised row - a lying manifest, a type the card does not have, a row the seat
+cannot hold and a torn payload are all refused with the table unmoved, and a revert hands back the original bytes
+and the original host pair; 17: the ceiling inside the host RAM plan, four boxes), and a new unit
+(`engine/src/split/tools/l3_cow_test.cpp`) grades the packer and the rules. ASan's LeakSanitizer caught the one
+real bug in the draft: a re-bake gave back the incumbent's pinned frames but left its 128-byte record standing, so
+a seat re-baked *n* times leaked *n* records - `publish()` frees it now (`engine/src/split/src/l3_cow.hpp:452`).
+Two things are still deliberately not done here. Nothing is open on the card: production stays at
+`FNX_L3_COW_MIB=0`, so the running 8010 sees none of this until an operator names a ceiling. And 9 of the model's
+48 layers cut their `down` tensor at `Q2_0`'s 64-value blocks, which `engine/src/split/src/expert_fill.hpp:187`
+has no rule for - a `Q2_0` down still bakes and round-trips as a span, but no card's *slice* of it can be named, so
+those 9 layers cannot hold a revised row until Phase O3-A decides whether to teach the loader that cut or fold those
+layers onto `IQ4_NL`.
 
 ## Opt-in tier controls - implemented, measured, still off by default
 

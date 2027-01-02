@@ -60,6 +60,30 @@ struct Bank {
     bool (*pread_row)(const void* handle, long long row_id, char* dst, const BankRow& row) = nullptr;
 };
 
+// Step 8z Phase O2 (src/l3_cow.hpp): one (layer, expert) whose bytes were revised while the engine served, and how
+// to ask for them. A revision is the row this geometry would have cut -- the same two halves, the same lengths, the
+// same quantization type, checked when it was registered and not here -- so the only question left is whether one
+// stands on this seat. Null (the default, and what every run that never heard of the overlay leaves) means "the file
+// answers", and no branch below changes.
+//
+// The two halves travel apart because both roads a row is cut into keep them apart: FNX_PF_STAGE_MIB sizes a stage
+// with cap rows of gu and then cap rows of down (src/prefill.cu:1778-1780), and a cold pool's row wants them end to
+// end. A revision that answers one road and not the other would be a tier that agrees about one expert's bytes in
+// one place only.
+struct CowRow {
+    const uint8_t* gu = nullptr;    // this card's gate|up half, gs bytes
+    const uint8_t* dn = nullptr;    // this card's down slice, ds bytes
+    size_t gs = 0, ds = 0;
+    unsigned long long gen = 0;     // the table's own counter: a reader can see which registration it answered
+};
+
+// One handle for the whole process: a row's identity needs its card and its layer as well as its expert, and both
+// ride in the geometry next to the handle (cow_key below), so no caller has to own a record that outlives a copy.
+struct Cow {
+    const void* handle = nullptr;
+    bool (*look)(const void* handle, long long cow_key, long long expert, CowRow& out) = nullptr;
+};
+
 // What one (card, layer) can answer from one file: the three tensors' mappings, and the arithmetic that slices them
 // the way the loader sliced them. Worked out once per (card, layer); fill_row() then answers any expert of it.
 struct RowGeo {
@@ -94,6 +118,13 @@ struct RowGeo {
     const Bank* bank = nullptr;
     const char* bank_dtype = nullptr;
     const char* bank_quant = nullptr;
+    // A registered revision of this (card, layer)'s rows answers before either source, and asked for first: it is
+    // the newer truth about the one expert it names. Null -- the default, and what every caller that has never seen
+    // src/l3_cow.hpp leaves -- keeps every read below exactly as it was. cow_key carries the card and the layer this
+    // geometry cuts, because a revision is per card: the same expert of the same layer is a different half of the
+    // row on the other card, and reading card 1's bytes as card 0's is a wrong weight rather than an error.
+    const Cow* cow = nullptr;
+    long long cow_key = 0;
     bool ok = false;
 };
 
@@ -203,10 +234,32 @@ inline bool fill_row_from_bank(const Bank& bank, const RowGeo& fg, long long e, 
     return bank.pread_row(bank.handle, e, dst, br);
 }
 
+// The overlay's answer for expert `e`, into the two halves a row is always made of. Asked for before the bank and
+// before the mapping, and refused (leaving both buffers untouched, exactly like the two paths below) when no
+// revision stands on this seat, when the handle cannot be reached, or when the revision's two lengths are not this
+// geometry's two lengths -- a registration checked its own card and row length on the way in (src/l3_cow.hpp's
+// agree()), so a mismatch here means the geometry and the table disagree about the model, which is a refusal and
+// never a trim.
+inline bool fill_row_from_cow(const RowGeo& fg, long long e, char* gu_dst, char* dn_dst) {
+    if (!fg.cow || !fg.cow->look || !gu_dst || !dn_dst) return false;
+    if (!fg.gs || !fg.ds) return false;
+    CowRow cr;
+    if (!fg.cow->look(fg.cow->handle, fg.cow_key, e, cr)) return false;
+    if (!cr.gu || !cr.dn || cr.gs != fg.gs || cr.ds != fg.ds) return false;
+    std::memcpy(gu_dst, cr.gu, cr.gs);
+    std::memcpy(dn_dst, cr.dn, cr.ds);
+    return true;
+}
+
 // expert `e` into dst, which must hold gs + ds bytes. False, and dst untouched, when this row is not answerable: the
 // geometry was refused, the expert is one the tensors do not have, or a byte the copies would read lies outside a
 // mapping. The bytes it does write are the bytes the loader's own slicing would have written for the same expert.
 inline bool fill_row(const RowGeo& fg, long long e, char* dst) {
+    // A registered revision answers first: it is the newer truth about this one expert, and every tier asks this
+    // one function, so the cold pool, the tier's arena, the prompt stage and the CPU pair agree about its bytes by
+    // construction instead of by four places remembering to look. A refusal is the normal answer for every expert
+    // nobody revised, and then the two paths below run exactly as they always did.
+    if (fg.cow && dst && fill_row_from_cow(fg, e, dst, dst + fg.gs)) return true;
     // a bank answers instead of the mapping, and asked for first: a bank geometry has no mappings to range-check
     if (fg.bank) return fill_row_from_bank(*fg.bank, fg, e, dst);
     if (!fg.ok || !dst || !fg.half || !fg.rb_dn || !fg.n_out || e < 0 || e >= fg.nexp) return false;
@@ -242,6 +295,10 @@ inline bool fill_row(const RowGeo& fg, long long e, char* dst) {
 // keeps the pool road it has always had instead of a second copy of these strides. A refusal leaves both buffers
 // untouched, exactly like fill_row() leaving dst untouched.
 inline bool fill_row_split(const RowGeo& fg, long long e, char* gu_dst, char* dn_dst) {
+    // the same overlay, asked the same way: the prompt stage keeps the two halves apart, and a revision carries
+    // them apart, so this road needs no stitch. A run behind a cut bank used to stop here and keep the pool's road;
+    // with a revision on the seat it does not, because the answer needs neither the mapping nor the bank.
+    if (fg.cow && fill_row_from_cow(fg, e, gu_dst, dn_dst)) return true;
     if (fg.bank) return false;   // a bank answers whole rows into one buffer: this road is the mapping's
     if (!fg.ok || !gu_dst || !dn_dst || !fg.half || !fg.rb_dn || !fg.n_out || e < 0 || e >= fg.nexp) return false;
     if (!fg.g || !fg.u || !fg.d || !fg.g_end || !fg.u_end || !fg.d_end) return false;
